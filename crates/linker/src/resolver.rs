@@ -1,32 +1,25 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::elf;
-use crate::shims;
+use melon::{Linker, VirtualLibrary};
 
-unsafe extern "C" {
-    pub fn cork_linker_init();
-    pub fn cork_linker_load_virtual_library(
-        name: *const c_char,
-        sym_names: *const *const c_char,
-        sym_addrs: *const *mut c_void,
-        count: usize,
-    ) -> *mut c_void;
-    pub fn cork_linker_relocate_virtual_library(
-        handle: *mut c_void,
-        sym_names: *const *const c_char,
-        sym_addrs: *const *mut c_void,
-        count: usize,
-    );
-    pub fn cork_linker_load_library(path: *const c_char) -> *mut c_void;
-    pub fn cork_linker_get_symbol(handle: *mut c_void, symbol_name: *const c_char) -> *mut c_void;
-    pub fn cork_linker_get_error() -> *const c_char;
-    pub fn cork_linker_set_search_path(path: *const c_char);
-    pub fn cork_linker_call_jni_onload(handle: *mut c_void, java_vm: *mut c_void) -> c_int;
-}
+use crate::elf;
+use crate::shims::{self, SymTable};
+
+/// symbols provided internally by melon's bionic 'libdl.so' virtual library
+const BIONIC_LIBDL_SYMS: &[&str] = &[
+    "dlopen",
+    "dlsym",
+    "dlclose",
+    "dlerror",
+    "dladdr",
+    "dlvsym",
+    "dl_iterate_phdr",
+    "android_dlopen_ext",
+];
 
 pub struct SymbolResolver {
     h_libc: *mut c_void,
@@ -35,11 +28,12 @@ pub struct SymbolResolver {
     h_libegl: *mut c_void,
     h_libgles: *mut c_void,
 
-    vl_libc: *mut c_void,
-    vl_libm: *mut c_void,
-    vl_libz: *mut c_void,
-    vl_libegl: *mut c_void,
-    vl_libgles: *mut c_void,
+    vl_libc: VirtualLibrary,
+    vl_libm: VirtualLibrary,
+    vl_libz: VirtualLibrary,
+    vl_libegl: VirtualLibrary,
+    vl_libgles: VirtualLibrary,
+    _static_vlibs: Vec<VirtualLibrary>,
 
     resolved_symbols: Mutex<HashSet<String>>,
 }
@@ -48,71 +42,39 @@ unsafe impl Send for SymbolResolver {}
 unsafe impl Sync for SymbolResolver {}
 
 impl SymbolResolver {
-    pub fn new() -> Self {
-        unsafe {
-            cork_linker_init();
-        }
+    pub fn new(linker: Linker) -> Result<Self, melon::Error> {
+        let mut resolved: HashSet<String> =
+            BIONIC_LIBDL_SYMS.iter().map(|s| (*s).to_string()).collect();
 
-        let mut resolved = HashSet::new();
-
-        // open host shared libraries
         let h_libc = open_host_lib(&["libc.so.6", "libc.so"]);
         let h_libm = open_host_lib(&["libm.so.6", "libm.so"]);
         let h_libz = open_host_lib(&["libz.so.1", "libz.so"]);
         let h_libegl = open_host_lib(&["libEGL.so.1", "libEGL.so"]);
         let h_libgles = open_host_lib(&["libGLESv2.so.2", "libGLESv2.so"]);
 
-        // base libc shims
-        let libc_shims = shims::get_libc_shims();
-        for (name, _) in &libc_shims {
-            resolved.insert((*name).to_string());
+        let record = |set: &mut HashSet<String>, syms: &SymTable| {
+            set.extend(syms.iter().map(|(name, _)| (*name).to_string()));
+        };
+
+        let libc_shims = shims::libc_shims();
+        record(&mut resolved, &libc_shims);
+        let vl_libc = unsafe { linker.load_virtual_library("libc.so", libc_shims)? };
+
+        let egl_shims = unsafe { shims::egl_shims(h_libegl) };
+        record(&mut resolved, &egl_shims);
+        let vl_libegl = unsafe { linker.load_virtual_library("libEGL.so", egl_shims)? };
+
+        let vl_libm = unsafe { linker.load_virtual_library::<&str>("libm.so", [])? };
+        let vl_libz = unsafe { linker.load_virtual_library::<&str>("libz.so", [])? };
+        let vl_libgles = unsafe { linker.load_virtual_library::<&str>("libGLESv2.so", [])? };
+
+        let mut static_vlibs = Vec::new();
+        for (soname, table) in shims::static_libraries() {
+            record(&mut resolved, &table);
+            static_vlibs.push(unsafe { linker.load_virtual_library(soname, table)? });
         }
-        let vl_libc = unsafe { register_virtual_library("libc.so", &libc_shims) };
 
-        // empty shims for now (FOR NOW :P)
-        let vl_libm = unsafe { register_virtual_library("libm.so", &[]) };
-        let vl_libz = unsafe { register_virtual_library("libz.so", &[]) };
-        let vl_libegl = unsafe { register_virtual_library("libEGL.so", &[]) };
-        let vl_libgles = unsafe { register_virtual_library("libGLESv2.so", &[]) };
-
-        // android NDK libraries
-        let log_shims = shims::get_liblog_shims();
-        for (name, _) in &log_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("liblog.so", &log_shims) };
-
-        let android_shims = shims::get_libandroid_shims();
-        for (name, _) in &android_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("libandroid.so", &android_shims) };
-
-        let opensles_shims = shims::get_opensles_shims();
-        for (name, _) in &opensles_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("libOpenSLES.so", &opensles_shims) };
-
-        let openmaxal_shims = shims::get_openmaxal_shims();
-        for (name, _) in &openmaxal_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("libOpenMAXAL.so", &openmaxal_shims) };
-
-        let mediandk_shims = shims::get_mediandk_shims();
-        for (name, _) in &mediandk_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("libmediandk.so", &mediandk_shims) };
-
-        let jnigraphics_shims = shims::get_jnigraphics_shims();
-        for (name, _) in &jnigraphics_shims {
-            resolved.insert((*name).to_string());
-        }
-        let _ = unsafe { register_virtual_library("libjnigraphics.so", &jnigraphics_shims) };
-
-        Self {
+        Ok(Self {
             h_libc,
             h_libm,
             h_libz,
@@ -123,134 +85,124 @@ impl SymbolResolver {
             vl_libz,
             vl_libegl,
             vl_libgles,
+            _static_vlibs: static_vlibs,
             resolved_symbols: Mutex::new(resolved),
-        }
+        })
     }
 
-    pub fn resolve_symbols(&self, symbols: &HashSet<String>) {
+    /// resolve undefined ELF symbols against host shared libraries and populate virtual libs;
+    /// returns any symbols that remained unresolved
+    pub fn resolve_symbols(&self, symbols: &HashSet<String>) -> Vec<String> {
         let mut resolved = self.resolved_symbols.lock().unwrap();
-
-        let mut new_libc = HashMap::new();
-        let mut new_libm = HashMap::new();
-        let mut new_libz = HashMap::new();
-        let mut new_libegl = HashMap::new();
-        let mut new_libgles = HashMap::new();
+        let (mut new_libc, mut new_libm, mut new_libz, mut new_libegl, mut new_libgles) = (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let mut unresolved = Vec::new();
 
         for sym in symbols {
-            if resolved.contains(sym) {
+            // keep weak section bounds unresolved (0) when empty
+            if resolved.contains(sym) || sym.starts_with("__start_") || sym.starts_with("__stop_") {
                 continue;
             }
-
             let Ok(c_sym) = CString::new(sym.as_str()) else {
                 continue;
             };
 
-            // graphics GLES
-            if sym.starts_with("gl") && !self.h_libgles.is_null() {
-                let s = unsafe { libc::dlsym(self.h_libgles, c_sym.as_ptr()) };
-                if !s.is_null() {
-                    new_libgles.insert(sym.clone(), s);
-                    resolved.insert(sym.clone());
-                    continue;
-                }
-            }
-
-            // graphics EGL
-            if sym.starts_with("egl") && !self.h_libegl.is_null() {
-                let s = unsafe { libc::dlsym(self.h_libegl, c_sym.as_ptr()) };
-                if !s.is_null() {
-                    new_libegl.insert(sym.clone(), s);
-                    resolved.insert(sym.clone());
-                    continue;
-                }
-            }
-
-            // compression (zlib)
-            if (sym.starts_with("inflate")
-                || sym.starts_with("deflate")
-                || sym.starts_with("crc32")
-                || sym.starts_with("adler32")
-                || sym.starts_with("zlib"))
-                && !self.h_libz.is_null()
+            if sym.starts_with("gl")
+                && let Some(s) = dlsym_from(self.h_libgles, &c_sym)
             {
-                let s = unsafe { libc::dlsym(self.h_libz, c_sym.as_ptr()) };
-                if !s.is_null() {
-                    new_libz.insert(sym.clone(), s);
-                    resolved.insert(sym.clone());
-                    continue;
-                }
-            }
-
-            // math (libm)
-            if !self.h_libm.is_null() {
-                let s = unsafe { libc::dlsym(self.h_libm, c_sym.as_ptr()) };
-                if !s.is_null() {
-                    new_libm.insert(sym.clone(), s);
-                    new_libc.insert(sym.clone(), s);
-                    resolved.insert(sym.clone());
-                    continue;
-                }
-            }
-
-            // host libc & RTLD_DEFAULT
-            let mut s = if self.h_libc.is_null() {
-                std::ptr::null_mut()
-            } else {
-                unsafe { libc::dlsym(self.h_libc, c_sym.as_ptr()) }
-            };
-            if s.is_null() {
-                s = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_sym.as_ptr()) };
-            }
-            if !s.is_null() {
+                new_libgles.insert(sym.clone(), s);
+            } else if sym.starts_with("egl")
+                && let Some(s) = dlsym_from(self.h_libegl, &c_sym)
+            {
+                new_libegl.insert(sym.clone(), s);
+            } else if is_zlib_sym(sym)
+                && let Some(s) = dlsym_from(self.h_libz, &c_sym)
+            {
+                new_libz.insert(sym.clone(), s);
+            } else if let Some(s) = dlsym_from(self.h_libm, &c_sym) {
+                new_libm.insert(sym.clone(), s);
                 new_libc.insert(sym.clone(), s);
-                resolved.insert(sym.clone());
+            } else if let Some(s) =
+                dlsym_from(self.h_libc, &c_sym).or_else(|| dlsym_from(libc::RTLD_DEFAULT, &c_sym))
+            {
+                new_libc.insert(sym.clone(), s);
+            } else {
+                unresolved.push(sym.clone());
+                continue;
+            }
+            resolved.insert(sym.clone());
+        }
+
+        for (vl, map) in [
+            (&self.vl_libc, new_libc),
+            (&self.vl_libm, new_libm),
+            (&self.vl_libz, new_libz),
+            (&self.vl_libegl, new_libegl),
+            (&self.vl_libgles, new_libgles),
+        ] {
+            if !map.is_empty() {
+                let _ = unsafe { vl.relocate(map) };
             }
         }
 
-        unsafe {
-            if !new_libc.is_empty() {
-                relocate_virtual_library(self.vl_libc, &new_libc);
-            }
-            if !new_libm.is_empty() {
-                relocate_virtual_library(self.vl_libm, &new_libm);
-            }
-            if !new_libz.is_empty() {
-                relocate_virtual_library(self.vl_libz, &new_libz);
-            }
-            if !new_libegl.is_empty() {
-                relocate_virtual_library(self.vl_libegl, &new_libegl);
-            }
-            if !new_libgles.is_empty() {
-                relocate_virtual_library(self.vl_libgles, &new_libgles);
-            }
-        }
+        unresolved.sort();
+        unresolved
     }
 
-    pub fn scan_and_resolve_file(&self, path: &Path) {
+    pub fn scan_and_resolve_file(&self, path: &Path) -> Vec<String> {
         let und_syms = elf::get_undefined_symbols(path);
-        if !und_syms.is_empty() {
-            self.resolve_symbols(&und_syms);
+        if und_syms.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_symbols(&und_syms)
         }
     }
 
-    pub fn scan_and_resolve_dir(&self, dir: &Path) {
+    pub fn scan_and_resolve_dir(&self, dir: &Path) -> Vec<String> {
         let Ok(entries) = fs::read_dir(dir) else {
-            return;
+            return Vec::new();
         };
 
         let mut all_und = HashSet::new();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().is_some_and(|ext| ext == "so") {
-                let s = elf::get_undefined_symbols(&p);
-                all_und.extend(s);
+                all_und.extend(elf::get_undefined_symbols(&p));
             }
         }
 
-        if !all_und.is_empty() {
-            self.resolve_symbols(&all_und);
+        if all_und.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_symbols(&all_und)
         }
     }
+}
+
+fn dlsym_from(handle: *mut c_void, sym: &CStr) -> Option<*mut c_void> {
+    if handle.is_null() {
+        return None;
+    }
+    let ptr = unsafe { libc::dlsym(handle, sym.as_ptr()) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
+fn is_zlib_sym(sym: &str) -> bool {
+    sym.starts_with("inflate")
+        || sym.starts_with("deflate")
+        || sym.starts_with("crc32")
+        || sym.starts_with("adler32")
+        || sym.starts_with("zlib")
+        || sym.starts_with("gz")
+        || matches!(
+            sym,
+            "compress" | "compress2" | "compressBound" | "uncompress" | "zError"
+        )
 }
 
 fn open_host_lib(candidates: &[&str]) -> *mut c_void {
@@ -264,54 +216,4 @@ fn open_host_lib(candidates: &[&str]) -> *mut c_void {
         }
     }
     std::ptr::null_mut()
-}
-
-unsafe fn register_virtual_library(name: &str, symbols: &[(&str, *mut c_void)]) -> *mut c_void {
-    let Ok(c_name) = CString::new(name) else {
-        return std::ptr::null_mut();
-    };
-
-    let c_sym_names: Vec<CString> = symbols
-        .iter()
-        .map(|(n, _)| CString::new(*n).unwrap())
-        .collect();
-    let sym_name_ptrs: Vec<*const c_char> = c_sym_names.iter().map(|s| s.as_ptr()).collect();
-    let sym_addr_ptrs: Vec<*mut c_void> = symbols.iter().map(|(_, a)| *a).collect();
-
-    unsafe {
-        cork_linker_load_virtual_library(
-            c_name.as_ptr(),
-            sym_name_ptrs.as_ptr(),
-            sym_addr_ptrs.as_ptr(),
-            symbols.len(),
-        )
-    }
-}
-
-unsafe fn relocate_virtual_library(handle: *mut c_void, symbols: &HashMap<String, *mut c_void>) {
-    if handle.is_null() || symbols.is_empty() {
-        return;
-    }
-
-    let c_sym_names: Vec<CString> = symbols
-        .keys()
-        .map(|k| CString::new(k.as_str()).unwrap())
-        .collect();
-    let sym_name_ptrs: Vec<*const c_char> = c_sym_names.iter().map(|s| s.as_ptr()).collect();
-    let sym_addr_ptrs: Vec<*mut c_void> = symbols.values().copied().collect();
-
-    unsafe {
-        cork_linker_relocate_virtual_library(
-            handle,
-            sym_name_ptrs.as_ptr(),
-            sym_addr_ptrs.as_ptr(),
-            symbols.len(),
-        );
-    }
-}
-
-impl Default for SymbolResolver {
-    fn default() -> Self {
-        Self::new()
-    }
 }

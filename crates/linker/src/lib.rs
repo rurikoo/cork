@@ -1,85 +1,124 @@
 #![allow(unsafe_code)]
+
 pub mod elf;
 pub mod resolver;
 pub mod shims;
 
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::Mutex;
+
 use jni::JniVm;
+use melon::{Library, Linker, OpenFlags};
 use resolver::SymbolResolver;
-use std::ffi::{CStr, CString, c_void};
-use std::path::Path;
+
+pub use melon;
 
 pub struct AndroidLoader {
     vm: JniVm,
+    linker: Linker,
     resolver: SymbolResolver,
+    loaded: Mutex<Vec<Library>>,
 }
 
 impl AndroidLoader {
-    /// initialize a new loader with an active fake JVM
-    pub fn new() -> Result<Self, &'static str> {
-        let vm = JniVm::new()?;
-        let resolver = SymbolResolver::new();
-        Ok(Self { vm, resolver })
+    /// initialize a new loader backed by 'melon' and 'usagi'
+    pub fn new() -> Result<Self, String> {
+        let vm = JniVm::new().map_err(|e| format!("usagi VM init failed: {e}"))?;
+        let linker = Linker::init();
+        let resolver = SymbolResolver::new(linker)
+            .map_err(|e| format!("melon virtual library setup failed: {e}"))?;
+        Ok(Self {
+            vm,
+            linker,
+            resolver,
+            loaded: Mutex::new(Vec::new()),
+        })
     }
 
-    /// set search directories for Android Bionic library resolution
-    pub fn set_search_path(&self, path: &Path) {
+    /// configure the extracted APK 'assets/' directory
+    pub fn set_assets_dir(&self, dir: PathBuf) {
+        shims::set_assets_dir(dir);
+    }
+
+    /// set search directories for android bionic library resolution
+    pub fn set_search_path(&self, path: &Path) -> Result<Vec<String>, String> {
+        self.linker
+            .update_ld_library_path(path.as_os_str())
+            .map_err(|e| format!("melon update_ld_library_path failed: {e}"))?;
+
+        let mut unresolved = Vec::new();
         let path_str = path.to_string_lossy();
-        if let Ok(c_path) = CString::new(path_str.as_bytes()) {
-            unsafe {
-                resolver::cork_linker_set_search_path(c_path.as_ptr());
-            }
-
-            for dir in path_str.split(':') {
-                if !dir.is_empty() {
-                    self.resolver.scan_and_resolve_dir(Path::new(dir));
-                }
+        for dir in path_str.split(':') {
+            if !dir.is_empty() {
+                unresolved.extend(self.resolver.scan_and_resolve_dir(Path::new(dir)));
             }
         }
+        unresolved.sort();
+        unresolved.dedup();
+        Ok(unresolved)
     }
 
-    /// load an android native library (.so) and invoke its `JNI_OnLoad`
+    /// open an android native library (.so) with melon and keep it loaded
+    /// returns the index of the loaded library and any symbols unresolved before 'dlopen'
+    pub fn open_library(&self, path: &Path) -> Result<(usize, Vec<String>), String> {
+        let unresolved = self.resolver.scan_and_resolve_file(path);
+        let lib = unsafe { self.linker.open(path, OpenFlags::NOW | OpenFlags::GLOBAL) }
+            .map_err(|e| format!("melon failed to load {}: {e}", path.display()))?;
+
+        let mut loaded = self.loaded.lock().unwrap();
+        let idx = loaded.len();
+        loaded.push(lib);
+        Ok((idx, unresolved))
+    }
+
+    /// invoke 'JNI_OnLoad' on a loaded library by index, returning the JNI version (or 0 if absent)
+    pub fn call_jni_onload(&self, idx: usize) -> Result<i32, String> {
+        let java_vm = self
+            .vm
+            .java_vm()
+            .map_err(|e| format!("JavaVM unavailable: {e}"))?;
+
+        let onload: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32> = {
+            let loaded = self.loaded.lock().unwrap();
+            let lib = loaded
+                .get(idx)
+                .ok_or_else(|| format!("invalid library handle index {idx}"))?;
+            unsafe { lib.symbol("JNI_OnLoad").ok() }
+        };
+
+        let Some(func) = onload else {
+            return Ok(0);
+        };
+        Ok(unsafe { func(java_vm, ptr::null_mut()) })
+    }
+
+    /// load an android native library (.so) and invoke its `JNI_OnLoad'
     pub fn load_library(&self, path: &Path) -> Result<i32, String> {
-        self.resolver.scan_and_resolve_file(path);
-
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|e| format!("Invalid library path: {e}"))?;
-
-        unsafe {
-            // open the dynamic library
-            let handle = resolver::cork_linker_load_library(c_path.as_ptr());
-
-            if handle.is_null() {
-                let err = resolver::cork_linker_get_error();
-                let err_msg = if err.is_null() {
-                    "Unknown linker error".to_string()
-                } else {
-                    CStr::from_ptr(err).to_string_lossy().into_owned()
-                };
-                return Err(format!(
-                    "mcpelauncher-linker failed to load {}: {err_msg}",
-                    path.display()
-                ));
-            }
-
-            // call JNI_OnLoad with the fake JVM
-            let version = resolver::cork_linker_call_jni_onload(handle, self.vm.java_vm());
-            Ok(version)
-        }
+        let (idx, _) = self.open_library(path)?;
+        self.call_jni_onload(idx)
     }
 
-    /// direct access to the underlying `JniVm`
+    /// look up a raw symbol address in a loaded library by index
+    pub fn get_symbol(&self, idx: usize, name: &str) -> Result<*mut c_void, String> {
+        let loaded = self.loaded.lock().unwrap();
+        let lib = loaded
+            .get(idx)
+            .ok_or_else(|| format!("invalid library handle index {idx}"))?;
+        lib.symbol_raw(name)
+            .map_err(|e| format!("symbol `{name}` lookup failed: {e}"))
+    }
+
+    /// direct access to the underlying 'JniVm'
     #[must_use]
     pub fn vm(&self) -> &JniVm {
         &self.vm
     }
 
-    /// retrieve a symbol from a loaded library handle
+    /// direct access to the underlying 'melon::Linker'.
     #[must_use]
-    pub unsafe fn get_symbol(&self, handle: *mut c_void, name: &str) -> *mut c_void {
-        if let Ok(c_name) = CString::new(name) {
-            unsafe { resolver::cork_linker_get_symbol(handle, c_name.as_ptr()) }
-        } else {
-            std::ptr::null_mut()
-        }
+    pub fn linker(&self) -> Linker {
+        self.linker
     }
 }
