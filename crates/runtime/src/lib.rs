@@ -5,7 +5,8 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-pub mod aurora;
+#[cfg(feature = "miko")]
+pub use miko;
 
 pub fn initialize_config_dir() -> io::Result<PathBuf> {
     if let Some(proj_dirs) = ProjectDirs::from("owo", "cork", "cork") {
