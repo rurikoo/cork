@@ -10,11 +10,19 @@ repository.workspace = true
 name = "cork"
 path = "src/main.rs"
 
+[features]
+default = ["gui", "miko"]
+gui = ["dep:gtk4"]
+miko = ["runtime/miko"]
+jnivm-trace = ["jni/jnivm-trace"]
+
 [dependencies]
 clap.workspace = true
-gtk4.workspace = true
-runtime.workspace = true
+gtk4 = { workspace = true, optional = true }
+runtime = { path = "../runtime", default-features = false }
 linker.workspace = true
+jni.workspace = true
+jni-sys.workspace = true
 anyhow.workspace = true
 
 [lints]

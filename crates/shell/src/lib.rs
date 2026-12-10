@@ -1,10 +1,12 @@
+pub mod boot;
 pub mod cli;
-
-use gtk4::prelude::*;
 
 pub const VERSION: &str = env!("BUILD_VERSION");
 
+#[cfg(feature = "gui")]
 pub fn build_ui(application: &gtk4::Application) {
+    use gtk4::prelude::*;
+
     let window = gtk4::ApplicationWindow::new(application);
     window.set_title(Some(&format!("cork {VERSION}")));
     window.set_default_size(350, 70);

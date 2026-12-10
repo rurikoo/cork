@@ -1,100 +1,155 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use gtk4::prelude::*;
-use gtk4::{Application, glib};
-use runtime::aurora::download_apk;
-use shell::{build_ui, cli};
+use jni::roblox::RobloxConfig;
+use shell::{boot, cli};
 
 const APP_ID: &str = "owo.cork.shell";
 const ROBLOX_PKG: &str = "com.roblox.client";
 const ROBLOX_BASE: &str = "com.roblox.client.apk";
-const ABI: &str = "arm64-v8a";
 
-fn main() -> glib::ExitCode {
+fn default_abi() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64-v8a"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "arm64-v8a"
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("[error] {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let matches = cli::build_cli().get_matches();
 
     if let Some(("info", _)) = matches.subcommand() {
         println!("version: {}", shell::VERSION);
         println!("aID: {APP_ID}");
-        return glib::ExitCode::SUCCESS;
+        println!("default ABI: {}", default_abi());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let debug = matches.get_flag("debug");
+    let headless = matches.get_flag("headless") || !cfg!(feature = "gui");
+    let abi = matches
+        .get_one::<String>("abi")
+        .map_or_else(|| default_abi().to_string(), Clone::clone);
+    let dump_jni = matches.get_one::<PathBuf>("dump-jni").map(PathBuf::as_path);
+    let run_secs = matches.get_one::<u64>("run-secs").copied().unwrap_or(5);
 
-    let config_path = match runtime::initialize_config_dir() {
-        Ok(path) => path,
-        Err(err) => {
-            eprintln!("[error] failed to initialize config dir: {err}");
-            return glib::ExitCode::FAILURE;
+    let config_path = match matches.get_one::<PathBuf>("data-dir") {
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create data dir {}", dir.display()))?;
+            dir.clone()
         }
+        None => runtime::initialize_config_dir().context("failed to initialize config dir")?,
     };
     if debug {
-        println!("[dbg] initialized config dir at: {}", config_path.display());
+        println!("[dbg] data dir: {}", config_path.display());
     }
 
-    let apks = match resolve_apks(matches.get_one::<PathBuf>("apk"), &config_path) {
-        Ok(apks) => apks,
-        Err(err) => {
-            eprintln!("[error] {err:#}");
-            return glib::ExitCode::FAILURE;
-        }
-    };
+    let apks = resolve_apks(matches.get_one::<PathBuf>("apk"), &config_path)?;
 
-    let lib_dir = config_path.join("lib");
+    let lib_dir = config_path.join("lib").join(&abi);
     let assets_dir = config_path.join("assets");
-    if let Err(err) = fs::create_dir_all(&lib_dir).and_then(|()| fs::create_dir_all(&assets_dir)) {
-        eprintln!("[err] failed to create lib/assets directories: {err}");
-        return glib::ExitCode::FAILURE;
+    let files_dir = config_path.join("files");
+    let cache_dir = config_path.join("cache");
+    let external_dir = config_path.join("external");
+    for dir in [&lib_dir, &assets_dir, &files_dir, &cache_dir, &external_dir] {
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     }
 
-    let extracted_libs = match extract_libs(&apks, &lib_dir) {
-        Ok(libs) => libs,
-        Err(err) => {
-            eprintln!("[err] {err:#}");
-            return glib::ExitCode::FAILURE;
-        }
-    };
+    let extracted_libs = extract_libs(&apks, &lib_dir, &abi)?;
+    extract_assets(&apks, &assets_dir)?;
 
-    if let Err(err) = extract_assets(&apks, &assets_dir) {
-        eprintln!("[err] {err:#}");
-        return glib::ExitCode::FAILURE;
-    }
+    let loader = linker::AndroidLoader::new()
+        .map_err(|err| anyhow::anyhow!("failed to initialize melon/usagi loader: {err}"))?;
 
-    let loader = match linker::AndroidLoader::new() {
-        Ok(l) => l,
-        Err(err) => {
-            eprintln!("[err] failed to initialize JNI environment: {err}");
-            return glib::ExitCode::FAILURE;
-        }
-    };
-
-    // shims plus extracted libs, so the linker can find both
     let shims_dir =
         runtime::setup_system_shims(&config_path).unwrap_or_else(|_| config_path.join("shims"));
     let search_path = format!("{}:{}", shims_dir.display(), lib_dir.display());
-    loader.set_search_path(Path::new(&search_path));
+    let dir_unresolved = loader
+        .set_search_path(Path::new(&search_path))
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
 
     if debug {
         println!(
-            "[dbg] JNI VM initialized (JavaVM: {:p}, JNIEnv: {:p})",
-            loader.vm().java_vm(),
-            loader.vm().jni_env()
+            "[dbg] usagi VM initialized (JavaVM: {:p}, JNIEnv: {:p})",
+            loader.vm().java_vm().unwrap_or(std::ptr::null_mut()),
+            loader.vm().jni_env().unwrap_or(std::ptr::null_mut()),
         );
-        println!("[dbg] linker search path set to: {search_path}");
+        println!("[dbg] melon search path: {search_path}");
+        if !dir_unresolved.is_empty() {
+            println!(
+                "[dbg] unresolved symbols across dir ({}): {:?}",
+                dir_unresolved.len(),
+                dir_unresolved
+            );
+        }
     }
 
-    preload_libs(&loader, &extracted_libs, debug);
-
-    if debug {
-        println!("[dbg] launching gtk4 window...");
+    if let Some(roblox_so) = extracted_libs
+        .iter()
+        .find(|p| p.file_name() == Some(OsStr::new("libroblox.so")))
+    {
+        let roblox_cfg = RobloxConfig {
+            files_dir,
+            cache_dir,
+            external_dir,
+            assets_dir,
+            base_url: "https://www.roblox.com/".to_string(),
+            roblox_version: "2.749.1427".to_string(),
+            package_name: ROBLOX_PKG.to_string(),
+            width: 1280,
+            height: 720,
+        };
+        boot::boot_roblox(&loader, roblox_so, &roblox_cfg, run_secs, dump_jni, debug)?;
+    } else {
+        anyhow::bail!(
+            "libroblox.so not found in extracted ABI `{abi}` libraries ({})",
+            lib_dir.display()
+        );
     }
 
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
-    app.run_with_args::<&str>(&[])
+    if headless {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(0);
+    }
+
+    #[cfg(feature = "gui")]
+    {
+        use gtk4::Application;
+        use gtk4::prelude::*;
+
+        if debug {
+            println!("[dbg] launching gtk4 window...");
+        }
+        let app = Application::builder().application_id(APP_ID).build();
+        app.connect_activate(shell::build_ui);
+        let status = app.run_with_args::<&str>(&[]);
+        Ok(if status == gtk4::glib::ExitCode::SUCCESS {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        })
+    }
+
+    #[cfg(not(feature = "gui"))]
+    Ok(ExitCode::SUCCESS)
 }
 
 fn resolve_apks(arg: Option<&PathBuf>, config_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -112,15 +167,21 @@ fn ensure_roblox_apks(config_dir: &Path) -> Result<Vec<PathBuf>> {
     let pkg_dir = config_dir.join(ROBLOX_PKG);
     let mut apks = find_apks(&pkg_dir);
 
+    #[cfg(feature = "miko")]
     if apks.is_empty() {
         println!("downloading APK from google play");
-        download_apk(ROBLOX_PKG.to_string(), config_dir)?;
+        runtime::miko::download_apk(
+            ROBLOX_PKG,
+            runtime::miko::DeviceSource::Builtin("px_9a"),
+            None,
+            config_dir,
+        )?;
         apks = find_apks(&pkg_dir);
     }
 
     anyhow::ensure!(
         !apks.is_empty(),
-        "no .apk files found in {}",
+        "no .apk files found in {} (pass --apk <PATH>)",
         pkg_dir.display()
     );
 
@@ -138,15 +199,15 @@ fn find_apks(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn extract_libs(apks: &[PathBuf], lib_dir: &Path) -> Result<Vec<PathBuf>> {
+fn extract_libs(apks: &[PathBuf], lib_dir: &Path, abi: &str) -> Result<Vec<PathBuf>> {
     let mut libs = Vec::new();
     for apk in apks {
-        let files = runtime::extract_libraries(apk, lib_dir, Some(ABI))
+        let files = runtime::extract_libraries(apk, lib_dir, Some(abi))
             .with_context(|| format!("failed to extract libraries from {}", apk.display()))?;
         libs.extend(files);
     }
     println!(
-        "extracted {} libraries to {}",
+        "extracted {} libraries for `{abi}` to {}",
         libs.len(),
         lib_dir.display()
     );
@@ -162,20 +223,4 @@ fn extract_assets(apks: &[PathBuf], assets_dir: &Path) -> Result<()> {
     }
     println!("extracted {count} asset files to {}", assets_dir.display());
     Ok(())
-}
-
-fn preload_libs(loader: &linker::AndroidLoader, libs: &[PathBuf], debug: bool) {
-    for lib_path in libs {
-        match loader.load_library(lib_path) {
-            Ok(version) if version > 0 => {
-                println!(
-                    "[linker] loaded {} (JNI version: 0x{version:x})",
-                    lib_path.display()
-                );
-            }
-            Ok(_) if debug => println!("[dbg] loaded {}", lib_path.display()),
-            Err(err) if debug => eprintln!("[linker] note: {err}"),
-            Ok(_) | Err(_) => {}
-        }
-    }
 }
