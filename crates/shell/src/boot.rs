@@ -19,6 +19,12 @@ pub fn boot_roblox(
     dump_jni: Option<&Path>,
     debug: bool,
 ) -> Result<()> {
+    let run_dur = Duration::from_secs(run_secs.max(1));
+    anyhow::ensure!(
+        Instant::now().checked_add(run_dur).is_some(),
+        "--run-secs {run_secs} exceeds maximum supported duration"
+    );
+
     loader.set_assets_dir(cfg.assets_dir.clone());
 
     let handles = setup_roblox_jni(loader.vm().vm(), cfg)
@@ -88,30 +94,22 @@ unsafe fn lookup_fn<T: Copy>(loader: &AndroidLoader, lib_idx: usize, name: &str)
 }
 
 fn sync_cacert(src: &Path, dst: &Path) {
-    let Ok(src_meta) = std::fs::metadata(src) else {
+    let Ok(src_bytes) = std::fs::read(src) else {
         return;
     };
-    if !src_meta.is_file() {
+    if std::fs::read(dst).ok().as_deref() == Some(src_bytes.as_slice()) {
         return;
     }
-    let up_to_date = std::fs::metadata(dst).is_ok_and(|dst_meta| {
-        dst_meta.is_file()
-            && dst_meta.len() == src_meta.len()
-            && matches!(
-                (dst_meta.modified(), src_meta.modified()),
-                (Ok(d), Ok(s)) if d >= s
-            )
-    });
-    if up_to_date {
+    let Some(parent) = dst.parent() else {
         return;
-    }
-    if let Some(parent) = dst.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
         eprintln!("[boot] failed to create {}: {err}", parent.display());
         return;
     }
-    if let Err(err) = std::fs::copy(src, dst) {
+    let tmp = parent.join(format!(".cacert.pem.tmp.{}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, &src_bytes).and_then(|()| std::fs::rename(&tmp, dst)) {
+        let _ = std::fs::remove_file(&tmp);
         eprintln!(
             "[boot] failed to copy {} to {}: {err}",
             src.display(),
@@ -307,7 +305,7 @@ fn run_startup_sequence(
     unsafe { set_asset_path(raw_env, main_act_cls.as_raw(), assets_str.as_raw()) };
 
     // GameActivity.initializeNativeCode
-    linker::shims::prepare_thread_looper();
+    linker::shims::prepare_thread_looper().map_err(|e| anyhow!("{e}"))?;
     if debug {
         println!("[boot] 5/9 GameActivity.initializeNativeCode");
     }
@@ -406,7 +404,9 @@ fn run_startup_sequence(
         )?
     };
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(run_secs.max(1));
+    let deadline = started
+        .checked_add(Duration::from_secs(run_secs.max(1)))
+        .ok_or_else(|| anyhow!("--run-secs {run_secs} exceeds maximum supported duration"))?;
     let fallback = Duration::from_secs(run_secs.saturating_sub(1).min(1));
     let mut sent_init = false;
     while Instant::now() < deadline {

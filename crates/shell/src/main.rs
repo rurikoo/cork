@@ -42,6 +42,11 @@ fn run() -> Result<ExitCode> {
     }
 
     let debug = matches.get_flag("debug");
+    #[cfg(not(feature = "gui"))]
+    anyhow::ensure!(
+        !matches.get_flag("gui"),
+        "--gui requires building cork with the `gui` feature enabled"
+    );
     let headless =
         matches.get_flag("headless") || !matches.get_flag("gui") || !cfg!(feature = "gui");
     let abi = matches
