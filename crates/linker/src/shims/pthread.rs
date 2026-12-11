@@ -6,6 +6,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::SymTable;
 
+unsafe extern "C" {
+    fn sem_clockwait(
+        sem: *mut libc::sem_t,
+        clockid: libc::clockid_t,
+        abs_timeout: *const libc::timespec,
+    ) -> c_int;
+}
+
+fn sem_invalid() -> c_int {
+    unsafe { *libc::__errno_location() = libc::EINVAL };
+    -1
+}
+
 const MAGIC_MUTEX: u32 = 0x4d54_5831;
 const MAGIC_COND: u32 = 0x434e_4431;
 const MAGIC_RWLOCK: u32 = 0x5257_4c31;
@@ -14,7 +27,7 @@ const MAGIC_SEM: u32 = 0x5345_4d31;
 
 static PTHREAD_LAZY_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// matches bionic's 4-byte 'int32_t __private[]' alignment;
+/// matches bionic's 4-byte `int32_t __private[]` alignment;
 /// note: do not use 8-byte atomics
 #[repr(C)]
 struct BionicSlot {
@@ -105,10 +118,15 @@ impl<T, const MAGIC: u32> Boxed<T, MAGIC> {
         if bionic.is_null() {
             return null_err;
         }
-        if let Some(addr) = unsafe { &*bionic.cast::<BionicSlot>() }.take_ptr(MAGIC) {
+        let _guard = PTHREAD_LAZY_INIT_LOCK.lock().unwrap();
+        let slot = unsafe { &*bionic.cast::<BionicSlot>() };
+        if let Some(addr) = slot.load_ptr(MAGIC) {
             let ptr = addr as *mut T;
             let rc = unsafe { f(ptr) };
-            drop(unsafe { Box::from_raw(ptr) });
+            if rc == 0 {
+                let _ = slot.take_ptr(MAGIC);
+                drop(unsafe { Box::from_raw(ptr) });
+            }
             return rc;
         }
         0
@@ -179,7 +197,14 @@ pub fn symbols() -> SymTable {
         fn "pthread_mutex_unlock"(m: *mut c_void) -> c_int { if m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_mutex_unlock(mutex_ptr(m)) } } },
 
         fn "pthread_condattr_init"(a: *mut c_long) -> c_int { if a.is_null() { libc::EINVAL } else { unsafe { *a = c_long::from(libc::CLOCK_REALTIME) }; 0 } },
-        fn "pthread_condattr_setclock"(a: *mut c_long, clk: libc::clockid_t) -> c_int { if a.is_null() { libc::EINVAL } else { unsafe { *a = c_long::from(clk) }; 0 } },
+        fn "pthread_condattr_setclock"(a: *mut c_long, clk: libc::clockid_t) -> c_int {
+            if a.is_null() || !matches!(clk, libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC) {
+                libc::EINVAL
+            } else {
+                unsafe { *a = c_long::from(clk) };
+                0
+            }
+        },
         fn "pthread_cond_init"(c: *mut c_void, a: *const c_long) -> c_int {
             unsafe {
                 CondBox::alloc_init(c, libc::EINVAL, |ptr| {
@@ -187,9 +212,16 @@ pub fn symbols() -> SymTable {
                         libc::pthread_cond_init(ptr, ptr::null())
                     } else {
                         let mut ga = std::mem::zeroed::<libc::pthread_condattr_t>();
-                        libc::pthread_condattr_init(&raw mut ga);
-                        libc::pthread_condattr_setclock(&raw mut ga, (*a) as libc::clockid_t);
-                        let r = libc::pthread_cond_init(ptr, &raw const ga);
+                        let init_rc = libc::pthread_condattr_init(&raw mut ga);
+                        if init_rc != 0 {
+                            return init_rc;
+                        }
+                        let clk_rc = libc::pthread_condattr_setclock(&raw mut ga, (*a) as libc::clockid_t);
+                        let r = if clk_rc != 0 {
+                            clk_rc
+                        } else {
+                            libc::pthread_cond_init(ptr, &raw const ga)
+                        };
                         libc::pthread_condattr_destroy(&raw mut ga);
                         r
                     }
@@ -225,10 +257,34 @@ pub fn symbols() -> SymTable {
             unsafe { libc::pthread_create(th, AttrBox::get(a).unwrap_or(ptr::null_mut()), start, arg) }
         },
 
-        fn "sem_init"(sem: *mut c_void, pshared: c_int, val: c_uint) -> c_int { unsafe { SemBox::alloc_init(sem, -1, |ptr| libc::sem_init(ptr, pshared, val)) } },
-        fn "sem_destroy"(sem: *mut c_void) -> c_int { unsafe { SemBox::destroy(sem, -1, libc::sem_destroy) } },
-        fn "sem_wait"(sem: *mut c_void) -> c_int { unsafe { SemBox::get(sem).map_or(-1, |p| libc::sem_wait(p)) } },
-        fn "sem_post"(sem: *mut c_void) -> c_int { unsafe { SemBox::get(sem).map_or(-1, |p| libc::sem_post(p)) } },
+        fn "sem_init"(sem: *mut c_void, pshared: c_int, val: c_uint) -> c_int {
+            if pshared != 0 {
+                unsafe { *libc::__errno_location() = libc::ENOSYS };
+                return -1;
+            }
+            if sem.is_null() {
+                return sem_invalid();
+            }
+            unsafe { SemBox::alloc_init(sem, -1, |ptr| libc::sem_init(ptr, 0, val)) }
+        },
+        fn "sem_destroy"(sem: *mut c_void) -> c_int {
+            if sem.is_null() {
+                return sem_invalid();
+            }
+            unsafe { SemBox::destroy(sem, -1, libc::sem_destroy) }
+        },
+        fn "sem_wait"(sem: *mut c_void) -> c_int { unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| libc::sem_wait(p)) } },
+        fn "sem_trywait"(sem: *mut c_void) -> c_int { unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| libc::sem_trywait(p)) } },
+        fn "sem_timedwait"(sem: *mut c_void, abs_timeout: *const libc::timespec) -> c_int {
+            unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| libc::sem_timedwait(p, abs_timeout)) }
+        },
+        fn "sem_clockwait"(sem: *mut c_void, clockid: libc::clockid_t, abs_timeout: *const libc::timespec) -> c_int {
+            unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| sem_clockwait(p, clockid, abs_timeout)) }
+        },
+        fn "sem_post"(sem: *mut c_void) -> c_int { unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| libc::sem_post(p)) } },
+        fn "sem_getvalue"(sem: *mut c_void, sval: *mut c_int) -> c_int {
+            unsafe { SemBox::get(sem).map_or_else(sem_invalid, |p| libc::sem_getvalue(p, sval)) }
+        },
     }
 }
 
@@ -283,6 +339,103 @@ mod tests {
 
             assert_eq!(sem_init(sem, 0, 1), 0);
             assert_eq!(sem_wait(sem), 0);
+            assert_eq!(sem_post(sem), 0);
+            assert_eq!(sem_destroy(sem), 0);
+        }
+    }
+
+    #[test]
+    fn mutex_destroy_keeps_locked_mutex_intact() {
+        let table = symbols();
+        let find = |name: &str| table.iter().find(|(k, _)| *k == name).unwrap().1;
+        let mut storage = [0u32; 16];
+        let mutex = storage.as_mut_ptr().cast::<c_void>();
+
+        unsafe {
+            let init: unsafe extern "C" fn(*mut c_void, *const c_long) -> c_int =
+                std::mem::transmute(find("pthread_mutex_init"));
+            let lock: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_mutex_lock"));
+            let unlock: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_mutex_unlock"));
+            let destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_mutex_destroy"));
+
+            assert_eq!(init(mutex, ptr::null()), 0);
+            assert_eq!(lock(mutex), 0);
+            let before = MutexBox::get(mutex).unwrap();
+            assert_eq!(destroy(mutex), libc::EBUSY);
+            assert_eq!(MutexBox::get(mutex), Some(before));
+            assert_eq!(unlock(mutex), 0);
+            assert_eq!(destroy(mutex), 0);
+            assert_eq!(MutexBox::get(mutex), None);
+        }
+    }
+
+    #[test]
+    fn condattr_rejects_unsupported_clock_and_preserves_previous() {
+        let table = symbols();
+        let find = |name: &str| table.iter().find(|(k, _)| *k == name).unwrap().1;
+        let mut attr: c_long = 0;
+        let mut cond_storage = [0u32; 16];
+        let cond = cond_storage.as_mut_ptr().cast::<c_void>();
+
+        unsafe {
+            let attr_init: unsafe extern "C" fn(*mut c_long) -> c_int =
+                std::mem::transmute(find("pthread_condattr_init"));
+            let setclock: unsafe extern "C" fn(*mut c_long, libc::clockid_t) -> c_int =
+                std::mem::transmute(find("pthread_condattr_setclock"));
+            let cond_init: unsafe extern "C" fn(*mut c_void, *const c_long) -> c_int =
+                std::mem::transmute(find("pthread_cond_init"));
+            let cond_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_cond_destroy"));
+
+            assert_eq!(attr_init(&raw mut attr), 0);
+            assert_eq!(setclock(&raw mut attr, libc::CLOCK_MONOTONIC), 0);
+            assert_eq!(
+                setclock(&raw mut attr, libc::CLOCK_THREAD_CPUTIME_ID),
+                libc::EINVAL
+            );
+            assert_eq!(attr, c_long::from(libc::CLOCK_MONOTONIC));
+            assert_eq!(cond_init(cond, &raw const attr), 0);
+            assert_eq!(cond_destroy(cond), 0);
+
+            let bad_attr = c_long::from(libc::CLOCK_THREAD_CPUTIME_ID);
+            assert_eq!(cond_init(cond, &raw const bad_attr), libc::EINVAL);
+            assert_eq!(CondBox::get(cond), None);
+        }
+    }
+
+    #[test]
+    fn sem_rejects_pshared_and_shims_trywait_and_getvalue() {
+        let table = symbols();
+        let find = |name: &str| table.iter().find(|(k, _)| *k == name).unwrap().1;
+        let mut storage = [0u32; 16];
+        let sem = storage.as_mut_ptr().cast::<c_void>();
+
+        unsafe {
+            let sem_init: unsafe extern "C" fn(*mut c_void, c_int, c_uint) -> c_int =
+                std::mem::transmute(find("sem_init"));
+            let sem_trywait: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("sem_trywait"));
+            let sem_post: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("sem_post"));
+            let sem_getvalue: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int =
+                std::mem::transmute(find("sem_getvalue"));
+            let sem_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("sem_destroy"));
+
+            assert_eq!(sem_init(sem, 1, 1), -1);
+            assert_eq!(*libc::__errno_location(), libc::ENOSYS);
+            assert_eq!(SemBox::get(sem), None);
+
+            assert_eq!(sem_init(sem, 0, 1), 0);
+            let mut val = -1;
+            assert_eq!(sem_getvalue(sem, &raw mut val), 0);
+            assert_eq!(val, 1);
+            assert_eq!(sem_trywait(sem), 0);
+            assert_eq!(sem_trywait(sem), -1);
+            assert_eq!(*libc::__errno_location(), libc::EAGAIN);
             assert_eq!(sem_post(sem), 0);
             assert_eq!(sem_destroy(sem), 0);
         }

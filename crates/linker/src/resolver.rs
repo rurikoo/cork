@@ -128,7 +128,7 @@ impl SymbolResolver {
                 new_libm.insert(sym.clone(), s);
                 new_libc.insert(sym.clone(), s);
             } else if let Some(s) =
-                dlsym_from(self.h_libc, &c_sym).or_else(|| dlsym_from(libc::RTLD_DEFAULT, &c_sym))
+                dlsym_from(self.h_libc, &c_sym).or_else(|| dlsym_default(&c_sym))
             {
                 new_libc.insert(sym.clone(), s);
             } else {
@@ -192,6 +192,12 @@ fn dlsym_from(handle: *mut c_void, sym: &CStr) -> Option<*mut c_void> {
     (!ptr.is_null()).then_some(ptr)
 }
 
+fn dlsym_default(sym: &CStr) -> Option<*mut c_void> {
+    // RTLD_DEFAULT is null on glibc, so bypass the handle null check
+    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
 fn is_zlib_sym(sym: &str) -> bool {
     sym.starts_with("inflate")
         || sym.starts_with("deflate")
@@ -216,4 +222,15 @@ fn open_host_lib(candidates: &[&str]) -> *mut c_void {
         }
     }
     std::ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dlsym_default_resolves_when_null_handle_does_not() {
+        assert!(dlsym_from(std::ptr::null_mut(), c"malloc").is_none());
+        assert!(dlsym_default(c"malloc").is_some());
+    }
 }

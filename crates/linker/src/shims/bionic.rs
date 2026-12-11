@@ -1,4 +1,5 @@
-use std::ffi::{CStr, VaList, c_char, c_double, c_int, c_long, c_uint, c_void};
+use std::cell::RefCell;
+use std::ffi::{CStr, VaList, c_char, c_int, c_long, c_uint, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -7,6 +8,15 @@ use super::SymTable;
 static mut BIONIC_SF: [[u8; 152]; 3] = [[0; 152]; 3];
 static BIONIC_STACK_CHK_GUARD: usize = 0x595e_9fbd_94fd_a766;
 const LC_GLOBAL_LOCALE: libc::locale_t = ptr::without_provenance_mut(usize::MAX);
+const SIGMASK_SAVED_MAGIC: u64 = 0x5349_474d_4153_4b31;
+
+// glibc _setjmp only writes __jmpbuf + __mask_was_saved (0..68 on x86_64, 0..180 on aarch64),
+// leaving 16 bytes inside Bionic's jmp_buf tail for saved-mask magic and 8-byte kernel sigset
+#[cfg(target_arch = "x86_64")]
+const SIGMASK_FLAG_OFFSET: usize = 0x48;
+#[cfg(target_arch = "aarch64")]
+const SIGMASK_FLAG_OFFSET: usize = 0xb8;
+const SIGMASK_VAL_OFFSET: usize = SIGMASK_FLAG_OFFSET + 8;
 
 unsafe extern "C" {
     static mut stdin: *mut libc::FILE;
@@ -20,6 +30,22 @@ unsafe extern "C" {
     fn getc(stream: *mut libc::FILE) -> c_int;
     fn _setjmp(env: *mut c_void) -> c_int;
     fn _longjmp(env: *mut c_void, val: c_int) -> !;
+    fn strtold_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t);
+}
+
+// glibc's __cxa_thread_atexit_impl looks up the destructor/DSO in glibc's link_map
+struct ThreadDtorList(Vec<(unsafe extern "C" fn(*mut c_void), *mut c_void)>);
+
+impl Drop for ThreadDtorList {
+    fn drop(&mut self) {
+        while let Some((dtor, obj)) = self.0.pop() {
+            unsafe { dtor(obj) };
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_DTORS: RefCell<ThreadDtorList> = const { RefCell::new(ThreadDtorList(Vec::new())) };
 }
 
 unsafe fn unwrap_file(s: *mut c_void) -> *mut libc::FILE {
@@ -62,6 +88,147 @@ fn safe_locale(loc: libc::locale_t) -> libc::locale_t {
     } else {
         loc
     }
+}
+
+unsafe extern "C" fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
+    safe_locale(loc)
+}
+
+unsafe extern "C" fn bionic_sigsetjmp_prepare(env: *mut u8, savemask: c_int) {
+    unsafe {
+        let flag = env.add(SIGMASK_FLAG_OFFSET);
+        if savemask != 0 {
+            let mut mask = 0u64;
+            let rc = libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_SETMASK,
+                ptr::null::<u64>(),
+                &raw mut mask,
+                8usize,
+            );
+            if rc == 0 {
+                ptr::copy_nonoverlapping(
+                    mask.to_ne_bytes().as_ptr(),
+                    env.add(SIGMASK_VAL_OFFSET),
+                    8,
+                );
+                ptr::copy_nonoverlapping(SIGMASK_SAVED_MAGIC.to_ne_bytes().as_ptr(), flag, 8);
+                return;
+            }
+        }
+        ptr::copy_nonoverlapping(0u64.to_ne_bytes().as_ptr(), flag, 8);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int {
+    core::arch::naked_asm!(
+        "push rdi",
+        "call {prepare}",
+        "pop rdi",
+        "jmp {setjmp}@PLT",
+        prepare = sym bionic_sigsetjmp_prepare,
+        setjmp = sym _setjmp,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int {
+    core::arch::naked_asm!(
+        "stp x0, x30, [sp, #-16]!",
+        "bl {prepare}",
+        "ldp x0, x30, [sp], #16",
+        "b {setjmp}",
+        prepare = sym bionic_sigsetjmp_prepare,
+        setjmp = sym _setjmp,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_setjmp(_env: *mut c_void) -> c_int {
+    core::arch::naked_asm!(
+        "xor esi, esi",
+        "jmp {sigsetjmp}",
+        sigsetjmp = sym bionic_sigsetjmp,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_setjmp(_env: *mut c_void) -> c_int {
+    core::arch::naked_asm!(
+        "mov w1, #0",
+        "b {sigsetjmp}",
+        sigsetjmp = sym bionic_sigsetjmp,
+    );
+}
+
+unsafe extern "C" fn bionic_longjmp(env: *mut c_void, val: c_int) -> ! {
+    unsafe {
+        let base = env.cast::<u8>();
+        let mut flag_bytes = [0u8; 8];
+        ptr::copy_nonoverlapping(base.add(SIGMASK_FLAG_OFFSET), flag_bytes.as_mut_ptr(), 8);
+        if u64::from_ne_bytes(flag_bytes) == SIGMASK_SAVED_MAGIC {
+            let mut mask_bytes = [0u8; 8];
+            ptr::copy_nonoverlapping(base.add(SIGMASK_VAL_OFFSET), mask_bytes.as_mut_ptr(), 8);
+            let mask = u64::from_ne_bytes(mask_bytes);
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_SETMASK,
+                &raw const mask,
+                ptr::null_mut::<u64>(),
+                8usize,
+            );
+        }
+        _longjmp(env, val)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_strtold_l(
+    _nptr: *const c_char,
+    _endptr: *mut *mut c_char,
+    _loc: libc::locale_t,
+) {
+    core::arch::naked_asm!(
+        "push rdi",
+        "push rsi",
+        "sub rsp, 8",
+        "mov rdi, rdx",
+        "call {resolve}",
+        "mov rdx, rax",
+        "add rsp, 8",
+        "pop rsi",
+        "pop rdi",
+        "jmp {target}@PLT",
+        resolve = sym resolve_locale,
+        target = sym strtold_l,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_strtold_l(
+    _nptr: *const c_char,
+    _endptr: *mut *mut c_char,
+    _loc: libc::locale_t,
+) {
+    core::arch::naked_asm!(
+        "stp x0, x1, [sp, #-32]!",
+        "str x30, [sp, #16]",
+        "mov x0, x2",
+        "bl {resolve}",
+        "mov x2, x0",
+        "ldr x30, [sp, #16]",
+        "ldp x0, x1, [sp], #32",
+        "b {target}",
+        resolve = sym resolve_locale,
+        target = sym strtold_l,
+    );
 }
 
 macro_rules! locale_shims {
@@ -335,21 +502,38 @@ pub fn symbols() -> SymTable {
         "getaddrinfo" => bionic_getaddrinfo,
         fn "freeaddrinfo"(res: *mut RawAddrinfo) { if !res.is_null() { unsafe { swap_addrinfo_list(res); libc::freeaddrinfo(res.cast()); } } },
         // misc ABI / locale guards
-        fn "setjmp"(env: *mut c_void) -> c_int { unsafe { _setjmp(env) } },
-        fn "sigsetjmp"(env: *mut c_void, _s: c_int) -> c_int { unsafe { _setjmp(env) } },
-        fn "longjmp"(env: *mut c_void, val: c_int) -> ! { unsafe { _longjmp(env, val) } },
+        "setjmp" => bionic_setjmp,
+        "_setjmp" => bionic_setjmp,
+        "sigsetjmp" => bionic_sigsetjmp,
+        "longjmp" => bionic_longjmp,
+        "siglongjmp" => bionic_longjmp,
         fn "mallinfo"() -> BionicMallinfo { BionicMallinfo { fields: [0; 10] } },
         fn "newlocale"(mask: c_int, loc: *const c_char, base: libc::locale_t) -> libc::locale_t {
-            let name = if loc.is_null() { c"C".as_ptr() } else { loc };
-            let out = unsafe { libc::newlocale(mask, name, base) };
-            if out.is_null() { c_locale() } else { out }
+            if loc.is_null() {
+                unsafe { *libc::__errno_location() = libc::EINVAL };
+                return ptr::null_mut();
+            }
+            let host_base = if base == LC_GLOBAL_LOCALE { ptr::null_mut() } else { base };
+            unsafe { libc::newlocale(mask, loc, host_base) }
         },
         fn "freelocale"(loc: libc::locale_t) {
             if !loc.is_null() && loc != c_locale() && loc != LC_GLOBAL_LOCALE { unsafe { libc::freelocale(loc) }; }
         },
-        fn "strtold_l"(nptr: *const c_char, endptr: *mut *mut c_char, _loc: libc::locale_t) -> c_double { unsafe { libc::strtod(nptr, endptr) } },
+        "strtold_l" => bionic_strtold_l,
+        fn "__cxa_thread_atexit_impl"(
+            dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+            obj: *mut c_void,
+            _dso: *mut c_void,
+        ) -> c_int {
+            let Some(dtor) = dtor else {
+                return -1;
+            };
+            THREAD_DTORS
+                .try_with(|list| list.borrow_mut().0.push((dtor, obj)))
+                .map_or(-1, |()| 0)
+        },
         stub zero => [
-            "__cxa_atexit", "__cxa_finalize", "__cxa_thread_atexit_impl", "__register_atfork",
+            "__cxa_atexit", "__cxa_finalize", "__register_atfork",
             "__gcov_dump", "__gcov_flush", "pthread_atfork", "__libc_init",
             "ZSTD_trace_compress_begin", "ZSTD_trace_compress_end",
             "ZSTD_trace_decompress_begin", "ZSTD_trace_decompress_end",
@@ -377,4 +561,241 @@ pub fn symbols() -> SymTable {
         wcsxfrm_l(dst: *mut libc::wchar_t, src: *const libc::wchar_t, n: usize) -> usize;
     });
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn find_sym(name: &str) -> *mut c_void {
+        symbols().into_iter().find(|(k, _)| *k == name).unwrap().1
+    }
+
+    fn get_sigmask() -> u64 {
+        let mut mask = 0u64;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_SETMASK,
+                ptr::null::<u64>(),
+                &raw mut mask,
+                8usize,
+            )
+        };
+        assert_eq!(rc, 0);
+        mask
+    }
+
+    fn block_sigusr2(block: bool) {
+        let bit = 1u64 << (libc::SIGUSR2 - 1);
+        let how = if block {
+            libc::SIG_BLOCK
+        } else {
+            libc::SIG_UNBLOCK
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                how,
+                &raw const bit,
+                ptr::null_mut::<u64>(),
+                8usize,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn setjmp_and_sigsetjmp_restore_frame_and_sigmask() {
+        static JUMPED: AtomicUsize = AtomicUsize::new(0);
+
+        #[inline(never)]
+        unsafe fn jump_out(env: *mut c_void, val: c_int) -> ! {
+            unsafe { bionic_longjmp(env, val) }
+        }
+
+        // test on a dedicated thread so signal-mask mutations stay isolated
+        std::thread::spawn(|| {
+            let mut env = [0u64; 33];
+            let env_ptr = env.as_mut_ptr().cast::<c_void>();
+            let bit = 1u64 << (libc::SIGUSR2 - 1);
+
+            // plain setjmp / longjmp works
+            JUMPED.store(0, Ordering::SeqCst);
+            let rc = unsafe { bionic_setjmp(env_ptr) };
+            if rc == 0 {
+                JUMPED.store(1, Ordering::SeqCst);
+                unsafe { jump_out(env_ptr, 7) };
+            }
+            assert_eq!(rc, 7);
+            assert_eq!(JUMPED.load(Ordering::SeqCst), 1);
+
+            // sigsetjmp(env, 1) saves and restores signal mask
+            block_sigusr2(false);
+            let before = get_sigmask();
+            assert_eq!(before & bit, 0);
+            let rc = unsafe { bionic_sigsetjmp(env_ptr, 1) };
+            if rc == 0 {
+                block_sigusr2(true);
+                assert_ne!(get_sigmask() & bit, 0);
+                unsafe { jump_out(env_ptr, 11) };
+            }
+            assert_eq!(rc, 11);
+            assert_eq!(get_sigmask() & bit, 0);
+
+            // sigsetjmp(env, 0) preserves no-save behavior
+            let rc = unsafe { bionic_sigsetjmp(env_ptr, 0) };
+            if rc == 0 {
+                block_sigusr2(true);
+                unsafe { jump_out(env_ptr, 13) };
+            }
+            assert_eq!(rc, 13);
+            assert_ne!(get_sigmask() & bit, 0);
+            block_sigusr2(false);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn strtold_l_returns_native_long_double_abi() {
+        let mut end = ptr::null_mut();
+        let input = c"1.0xyz";
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut raw = [0u8; 10];
+            unsafe {
+                core::arch::asm!(
+                    "sub rsp, 8",
+                    "push {out}",
+                    "call {func}",
+                    "pop {out}",
+                    "add rsp, 8",
+                    "fstp tbyte ptr [{out}]",
+                    func = sym bionic_strtold_l,
+                    out = in(reg) raw.as_mut_ptr(),
+                    in("rdi") input.as_ptr(),
+                    in("rsi") &raw mut end,
+                    in("rdx") LC_GLOBAL_LOCALE,
+                    clobber_abi("C"),
+                );
+            }
+            // x87 80-bit extended representation of 1.0: significand 0x8000..00, exp 0x3fff
+            assert_eq!(raw, [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
+            assert_eq!(unsafe { CStr::from_ptr(end) }, c"xyz");
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut raw = 0u128;
+            unsafe {
+                core::arch::asm!(
+                    "str {out}, [sp, #-16]!",
+                    "bl {func}",
+                    "ldr {out}, [sp], #16",
+                    "str q0, [{out}]",
+                    func = sym bionic_strtold_l,
+                    out = in(reg) &raw mut raw,
+                    in("x0") input.as_ptr(),
+                    in("x1") &raw mut end,
+                    in("x2") LC_GLOBAL_LOCALE,
+                    clobber_abi("C"),
+                );
+            }
+            assert_eq!(raw, 0x3fff_0000_0000_0000_0000_0000_0000_0000u128);
+            assert_eq!(unsafe { CStr::from_ptr(end) }, c"xyz");
+        }
+    }
+
+    #[test]
+    fn cxa_thread_atexit_runs_destructor_on_thread_exit() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn dtor(obj: *mut c_void) {
+            assert_eq!(obj as usize, 0x1234);
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let reg: unsafe extern "C" fn(
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            *mut c_void,
+            *mut c_void,
+        ) -> c_int = unsafe { std::mem::transmute(find_sym("__cxa_thread_atexit_impl")) };
+
+        // also test a destructor outside glibc's link_map
+        #[cfg(target_arch = "x86_64")]
+        let code: &[u8] = &[0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, 0xc3]; // mov dword ptr [rdi], 1; ret
+        #[cfg(target_arch = "aarch64")]
+        let code: &[u8] = &[
+            0x21, 0x00, 0x80, 0x52, // mov w1, #1
+            0x01, 0x00, 0x00, 0xb9, // str w1, [x0]
+            0xc0, 0x03, 0x5f, 0xd6, // ret
+        ];
+        let page = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len()) };
+        let jit_dtor: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(page) };
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let flag_ptr = std::sync::Arc::as_ptr(&flag) as usize;
+        let page_addr = page as usize;
+
+        std::thread::spawn(move || {
+            assert_eq!(
+                unsafe {
+                    reg(
+                        Some(dtor),
+                        ptr::without_provenance_mut(0x1234),
+                        ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    reg(
+                        Some(jit_dtor),
+                        ptr::without_provenance_mut(flag_ptr),
+                        ptr::without_provenance_mut(page_addr),
+                    )
+                },
+                0
+            );
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(flag.load(Ordering::SeqCst), 1);
+        unsafe { libc::munmap(page, 4096) };
+    }
+
+    #[test]
+    fn newlocale_returns_null_on_unsupported_locale() {
+        let newloc: unsafe extern "C" fn(c_int, *const c_char, libc::locale_t) -> libc::locale_t =
+            unsafe { std::mem::transmute(find_sym("newlocale")) };
+        let freeloc: unsafe extern "C" fn(libc::locale_t) =
+            unsafe { std::mem::transmute(find_sym("freelocale")) };
+
+        let bad = unsafe {
+            newloc(
+                libc::LC_ALL_MASK,
+                c"nonexistent_locale_zz_ZZ".as_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        assert!(bad.is_null());
+
+        let good = unsafe { newloc(libc::LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut()) };
+        assert!(!good.is_null());
+        unsafe { freeloc(good) };
+    }
 }

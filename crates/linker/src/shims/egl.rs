@@ -41,22 +41,7 @@ pub fn egl_swap_count() -> u64 {
     EGL_SWAP_COUNT.load(Ordering::Relaxed)
 }
 
-unsafe extern "C" fn egl_choose_config(
-    dpy: *mut c_void,
-    attrib_list: *const i32,
-    configs: *mut *mut c_void,
-    config_size: i32,
-    num_config: *mut i32,
-) -> c_uint {
-    let Some(fns) = HOST_EGL_FNS.get() else {
-        return 0;
-    };
-    let ok = unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) };
-    if ok != 0 && !num_config.is_null() && unsafe { *num_config } > 0 {
-        return ok;
-    }
-
-    // retry with EGL_PBUFFER_BIT for headless EGL displays; e.g. mesa llvmpipe
+fn patch_surface_type(attrib_list: *const i32, clear_window: bool) -> Vec<i32> {
     let mut patched = Vec::with_capacity(32);
     let mut saw_surface_type = false;
     if !attrib_list.is_null() {
@@ -69,7 +54,12 @@ unsafe extern "C" fn egl_choose_config(
             let val = unsafe { *attrib_list.add(i + 1) };
             if key == EGL_SURFACE_TYPE {
                 saw_surface_type = true;
-                patched.extend([key, (val & !EGL_WINDOW_BIT) | EGL_PBUFFER_BIT]);
+                let next = if clear_window {
+                    (val & !EGL_WINDOW_BIT) | EGL_PBUFFER_BIT
+                } else {
+                    val | EGL_PBUFFER_BIT
+                };
+                patched.extend([key, next]);
             } else {
                 patched.extend([key, val]);
             }
@@ -77,10 +67,42 @@ unsafe extern "C" fn egl_choose_config(
         }
     }
     if !saw_surface_type {
-        patched.extend([EGL_SURFACE_TYPE, EGL_PBUFFER_BIT]);
+        let default_bits = if clear_window {
+            EGL_PBUFFER_BIT
+        } else {
+            EGL_WINDOW_BIT | EGL_PBUFFER_BIT
+        };
+        patched.extend([EGL_SURFACE_TYPE, default_bits]);
     }
     patched.push(EGL_NONE);
-    unsafe { (fns.choose_config)(dpy, patched.as_ptr(), configs, config_size, num_config) }
+    patched
+}
+
+unsafe extern "C" fn egl_choose_config(
+    dpy: *mut c_void,
+    attrib_list: *const i32,
+    configs: *mut *mut c_void,
+    config_size: i32,
+    num_config: *mut i32,
+) -> c_uint {
+    let Some(fns) = HOST_EGL_FNS.get() else {
+        return 0;
+    };
+    if num_config.is_null() {
+        return unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) };
+    }
+
+    // fake ANativeWindow uses a pbuffer, so prefer pbuffer-capable configs first
+    for clear_window in [false, true] {
+        let patched = patch_surface_type(attrib_list, clear_window);
+        let ok =
+            unsafe { (fns.choose_config)(dpy, patched.as_ptr(), configs, config_size, num_config) };
+        if ok != 0 && unsafe { *num_config } > 0 {
+            return ok;
+        }
+    }
+
+    unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) }
 }
 
 unsafe extern "C" fn egl_create_window_surface(
@@ -146,5 +168,31 @@ pub unsafe fn symbols(h_libegl: *mut c_void) -> SymTable {
         "eglChooseConfig" => egl_choose_config,
         "eglCreateWindowSurface" => egl_create_window_surface,
         "eglSwapBuffers" => egl_swap_buffers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_surface_type_adds_pbuffer_before_dropping_window() {
+        let attribs = [EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE];
+        assert_eq!(
+            patch_surface_type(attribs.as_ptr(), false),
+            vec![EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_NONE]
+        );
+        assert_eq!(
+            patch_surface_type(attribs.as_ptr(), true),
+            vec![EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE]
+        );
+        assert_eq!(
+            patch_surface_type(ptr::null(), false),
+            vec![EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_NONE]
+        );
+        assert_eq!(
+            patch_surface_type(ptr::null(), true),
+            vec![EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE]
+        );
     }
 }
