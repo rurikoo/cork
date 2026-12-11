@@ -10,7 +10,7 @@ use jni::roblox::{RobloxConfig, RobloxHandles, setup_roblox_jni};
 use jni_sys::{JNIEnv, jboolean, jbyteArray, jclass, jint, jlong, jobject, jstring};
 use linker::AndroidLoader;
 
-/// boot up roblox through 'JNI_OnLoad' and initialize everything
+/// boot up roblox through `JNI_OnLoad` and initialize everything
 pub fn boot_roblox(
     loader: &AndroidLoader,
     roblox_so: &Path,
@@ -70,11 +70,54 @@ fn write_jni_dump(loader: &AndroidLoader, path: &Path) -> Result<()> {
     Ok(())
 }
 
+unsafe fn cast_fn<T: Copy>(raw: *mut c_void) -> T {
+    const {
+        assert!(
+            size_of::<T>() == size_of::<*mut c_void>(),
+            "symbol type size mismatch"
+        );
+    }
+    unsafe { ptr::read((&raw const raw).cast::<T>()) }
+}
+
 unsafe fn lookup_fn<T: Copy>(loader: &AndroidLoader, lib_idx: usize, name: &str) -> Result<T> {
     let raw = loader
         .get_symbol(lib_idx, name)
         .map_err(|e| anyhow!("{e}"))?;
-    Ok(unsafe { ptr::read((&raw const raw).cast::<T>()) })
+    Ok(unsafe { cast_fn(raw) })
+}
+
+fn sync_cacert(src: &Path, dst: &Path) {
+    let Ok(src_meta) = std::fs::metadata(src) else {
+        return;
+    };
+    if !src_meta.is_file() {
+        return;
+    }
+    let up_to_date = std::fs::metadata(dst).is_ok_and(|dst_meta| {
+        dst_meta.is_file()
+            && dst_meta.len() == src_meta.len()
+            && matches!(
+                (dst_meta.modified(), src_meta.modified()),
+                (Ok(d), Ok(s)) if d >= s
+            )
+    });
+    if up_to_date {
+        return;
+    }
+    if let Some(parent) = dst.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("[boot] failed to create {}: {err}", parent.display());
+        return;
+    }
+    if let Err(err) = std::fs::copy(src, dst) {
+        eprintln!(
+            "[boot] failed to copy {} to {}: {err}",
+            src.display(),
+            dst.display()
+        );
+    }
 }
 
 fn run_startup_sequence(
@@ -112,12 +155,7 @@ fn run_startup_sequence(
     }
     let cacert_src = cfg.assets_dir.join("ssl").join("cacert.pem");
     let cacert_dst = cfg.files_dir.join("exe").join("ssl").join("cacert.pem");
-    if cacert_src.is_file() && !cacert_dst.is_file() {
-        if let Some(parent) = cacert_dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::copy(&cacert_src, &cacert_dst);
-    }
+    sync_cacert(&cacert_src, &cacert_dst);
     let content_dir = cfg.assets_dir.join("content");
     let assets_str = env.new_string(&content_dir.to_string_lossy())?;
     let base_url_str = env.new_string(&cfg.base_url)?;
@@ -310,18 +348,18 @@ fn run_startup_sequence(
             println!("[boot] 6/9 GameActivity.onStartNative + onResumeNative");
         }
         let on_start: unsafe extern "C" fn(*mut JNIEnv, jobject, jlong) =
-            unsafe { ptr::read((&raw const on_start_ptr).cast()) };
+            unsafe { cast_fn(on_start_ptr.as_ptr()) };
         unsafe { on_start(raw_env, activity.as_raw(), handle) };
     }
     if let Ok(on_resume_ptr) = game_act_cls.native_method_ptr("onResumeNative", "(J)V") {
         let on_resume: unsafe extern "C" fn(*mut JNIEnv, jobject, jlong) =
-            unsafe { ptr::read((&raw const on_resume_ptr).cast()) };
+            unsafe { cast_fn(on_resume_ptr.as_ptr()) };
         unsafe { on_resume(raw_env, activity.as_raw(), handle) };
     }
     if let Ok(on_focus_ptr) = game_act_cls.native_method_ptr("onWindowFocusChangedNative", "(JZ)V")
     {
         let on_focus: unsafe extern "C" fn(*mut JNIEnv, jobject, jlong, jboolean) =
-            unsafe { ptr::read((&raw const on_focus_ptr).cast()) };
+            unsafe { cast_fn(on_focus_ptr.as_ptr()) };
         unsafe { on_focus(raw_env, activity.as_raw(), handle, true) };
     }
     if let Ok(on_surf_ptr) =
@@ -331,7 +369,7 @@ fn run_startup_sequence(
             println!("[boot] 7/9 GameActivity.onSurfaceCreatedNative + onSurfaceChangedNative");
         }
         let on_surf: unsafe extern "C" fn(*mut JNIEnv, jobject, jlong, jobject) =
-            unsafe { ptr::read((&raw const on_surf_ptr).cast()) };
+            unsafe { cast_fn(on_surf_ptr.as_ptr()) };
         unsafe { on_surf(raw_env, activity.as_raw(), handle, surface.as_raw()) };
     }
     if let Ok(on_changed_ptr) =
@@ -345,7 +383,7 @@ fn run_startup_sequence(
             jint,
             jint,
             jint,
-        ) = unsafe { ptr::read((&raw const on_changed_ptr).cast()) };
+        ) = unsafe { cast_fn(on_changed_ptr.as_ptr()) };
         unsafe {
             on_changed(
                 raw_env,
@@ -367,14 +405,14 @@ fn run_startup_sequence(
             "Java_com_roblox_client_startup_MainGameActivity_nativeAppBridgeSetInitParams",
         )?
     };
-    let deadline = Instant::now() + Duration::from_secs(run_secs.max(1));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(run_secs.max(1));
+    let fallback = Duration::from_secs(run_secs.saturating_sub(1).min(1));
     let mut sent_init = false;
     while Instant::now() < deadline {
         if !sent_init {
             let requested = handles.bootstrap_requested.lock().is_ok_and(|g| *g);
-            if requested
-                || Instant::now() + Duration::from_secs(run_secs.saturating_sub(1)) >= deadline
-            {
+            if requested || started.elapsed() >= fallback {
                 if debug {
                     println!(
                         "[boot] 8/9 nativeSetDeviceInfo + nativeAppBridgeSetInitParams (requested={requested})"
@@ -394,6 +432,8 @@ fn run_startup_sequence(
         linker::shims::poll_thread_looper(remaining_ms.max(1));
     }
 
+    anyhow::ensure!(sent_init, "InitParams were not sent within {run_secs}s");
+
     if debug {
         let swaps = linker::shims::egl_swap_count();
         println!("[boot] 9/9 headless run window complete ({run_secs}s, eglSwapBuffers={swaps})");
@@ -402,4 +442,28 @@ fn run_startup_sequence(
     // keep handle visible to avoid unused warnings if terminateNativeCode isn't called
     let _ = handle as *mut c_void;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_cacert_copies_and_refreshes_on_change() {
+        let base = std::env::temp_dir().join(format!("cork_cacert_test_{}", std::process::id()));
+        let src = base.join("assets/ssl/cacert.pem");
+        let dst = base.join("files/exe/ssl/cacert.pem");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"cert-v1").unwrap();
+
+        sync_cacert(&src, &dst);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"cert-v1");
+
+        std::fs::write(&src, b"cert-v2-updated").unwrap();
+        sync_cacert(&src, &dst);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"cert-v2-updated");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

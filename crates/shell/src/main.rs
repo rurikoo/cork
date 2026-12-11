@@ -42,7 +42,8 @@ fn run() -> Result<ExitCode> {
     }
 
     let debug = matches.get_flag("debug");
-    let headless = matches.get_flag("headless") || !cfg!(feature = "gui");
+    let headless =
+        matches.get_flag("headless") || !matches.get_flag("gui") || !cfg!(feature = "gui");
     let abi = matches
         .get_one::<String>("abi")
         .map_or_else(|| default_abi().to_string(), Clone::clone);
@@ -140,6 +141,10 @@ fn run() -> Result<ExitCode> {
         }
         let app = Application::builder().application_id(APP_ID).build();
         app.connect_activate(shell::build_ui);
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(16), || {
+            linker::shims::poll_thread_looper(0);
+            gtk4::glib::ControlFlow::Continue
+        });
         let status = app.run_with_args::<&str>(&[]);
         Ok(if status == gtk4::glib::ExitCode::SUCCESS {
             ExitCode::SUCCESS

@@ -33,5 +33,10 @@ pub fn build_cli() -> Command {
                 .default_value("5")
                 .value_parser(value_parser!(u64)),
         )
-        .arg(arg!(--headless "Run without GTK4 shell window").action(ArgAction::SetTrue))
+        .arg(arg!(--headless "Run without GTK4 shell window (default)").action(ArgAction::SetTrue))
+        .arg(
+            arg!(--gui "Launch placeholder GTK4 shell window after boot")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("headless"),
+        )
 }
