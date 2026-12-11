@@ -91,10 +91,15 @@ impl AndroidLoader {
             return Ok(0);
         };
         let ver = unsafe { func(java_vm, ptr::null_mut()) };
-        if ver < jni_sys::JNI_VERSION_1_1 {
-            return Err(format!(
-                "JNI_OnLoad rejected initialization (returned {ver})"
-            ));
+        if !matches!(
+            ver,
+            jni_sys::JNI_VERSION_1_1
+                | jni_sys::JNI_VERSION_1_2
+                | jni_sys::JNI_VERSION_1_4
+                | jni_sys::JNI_VERSION_1_6
+                | jni_sys::JNI_VERSION_1_8
+        ) {
+            return Err(format!("JNI_OnLoad returned unsupported version 0x{ver:x}"));
         }
         Ok(ver)
     }

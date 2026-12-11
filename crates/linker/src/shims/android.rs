@@ -233,6 +233,8 @@ const EPOLL_ALOOPER_MAP: &[(i32, c_int)] = &[
 
 type LooperCallback = Option<unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int>;
 
+const WAKE_TOKEN: u64 = 0;
+
 struct LooperFdEntry {
     generation: u64,
     ident: c_int,
@@ -242,17 +244,44 @@ struct LooperFdEntry {
 
 #[derive(Clone, Copy)]
 struct PendingResponse {
+    generation: u64,
     fd: c_int,
     ident: c_int,
     events: c_int,
     data: *mut c_void,
 }
 
-#[derive(Default)]
 struct LooperState {
     fds: HashMap<c_int, LooperFdEntry>,
+    tokens: HashMap<u64, c_int>,
     next_gen: u64,
     pending: VecDeque<PendingResponse>,
+}
+
+impl Default for LooperState {
+    fn default() -> Self {
+        Self {
+            fds: HashMap::new(),
+            tokens: HashMap::new(),
+            next_gen: 1,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+impl LooperState {
+    fn pop_valid_pending(&mut self) -> Option<PendingResponse> {
+        while let Some(resp) = self.pending.pop_front() {
+            if self
+                .fds
+                .get(&resp.fd)
+                .is_some_and(|e| e.generation == resp.generation)
+            {
+                return Some(resp);
+            }
+        }
+        None
+    }
 }
 
 struct FakeLooper {
@@ -286,7 +315,7 @@ impl FakeLooper {
         }
         let mut ev = libc::epoll_event {
             events: libc::EPOLLIN.cast_unsigned(),
-            u64: u64::from(wake_fd.cast_unsigned()),
+            u64: WAKE_TOKEN,
         };
         if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, wake_fd, &raw mut ev) } != 0 {
             unsafe {
@@ -308,8 +337,12 @@ thread_local! {
 }
 
 /// prepare an `ALooper` on the calling thread
-pub fn prepare_thread_looper() {
-    let _ = unsafe { alooper_prepare(0) };
+pub fn prepare_thread_looper() -> Result<(), &'static str> {
+    if unsafe { alooper_prepare(0) }.is_null() {
+        Err("ALooper_prepare failed")
+    } else {
+        Ok(())
+    }
 }
 
 /// polls the current thread's `ALooper` once and runs ready fd callbacks
@@ -387,11 +420,12 @@ unsafe extern "C" fn alooper_add_fd(
             ep_events |= ep.cast_unsigned();
         }
     }
+    let mut st = l.state.lock().unwrap();
+    let generation = st.next_gen;
     let mut ev = libc::epoll_event {
         events: ep_events,
-        u64: u64::from(fd.cast_unsigned()),
+        u64: generation,
     };
-    let mut st = l.state.lock().unwrap();
     let op = if st.fds.contains_key(&fd) {
         libc::EPOLL_CTL_MOD
     } else {
@@ -400,9 +434,11 @@ unsafe extern "C" fn alooper_add_fd(
     if unsafe { libc::epoll_ctl(l.epoll_fd, op, fd, &raw mut ev) } != 0 {
         return -1;
     }
-    let generation = st.next_gen;
     st.next_gen = st.next_gen.wrapping_add(1);
-    st.fds.insert(
+    if st.next_gen == WAKE_TOKEN {
+        st.next_gen = 1;
+    }
+    if let Some(prev) = st.fds.insert(
         fd,
         LooperFdEntry {
             generation,
@@ -410,7 +446,10 @@ unsafe extern "C" fn alooper_add_fd(
             callback,
             data,
         },
-    );
+    ) {
+        st.tokens.remove(&prev.generation);
+    }
+    st.tokens.insert(generation, fd);
     st.pending.retain(|r| r.fd != fd);
     1
 }
@@ -435,7 +474,9 @@ fn remove_fd_locked(
             return -1;
         }
     }
-    st.fds.remove(&fd);
+    if let Some(removed) = st.fds.remove(&fd) {
+        st.tokens.remove(&removed.generation);
+    }
     st.pending.retain(|r| r.fd != fd);
     1
 }
@@ -473,10 +514,20 @@ unsafe extern "C" fn alooper_poll_once(
     out_events: *mut c_int,
     out_data: *mut *mut c_void,
 ) -> c_int {
+    if !out_fd.is_null() {
+        unsafe { *out_fd = 0 };
+    }
+    if !out_events.is_null() {
+        unsafe { *out_events = 0 };
+    }
+    if !out_data.is_null() {
+        unsafe { *out_data = ptr::null_mut() };
+    }
+
     let Some(l) = THREAD_LOOPER.with(|cell| cell.borrow().clone()) else {
         return ALOOPER_POLL_ERROR;
     };
-    if let Some(resp) = l.state.lock().unwrap().pending.pop_front() {
+    if let Some(resp) = l.state.lock().unwrap().pop_valid_pending() {
         return unsafe { write_poll_out(resp, out_fd, out_events, out_data) };
     }
 
@@ -492,11 +543,10 @@ unsafe extern "C" fn alooper_poll_once(
     let count = usize::try_from(n).unwrap_or(0);
     let mut woke = false;
     let mut had_callback = false;
-    let mut first_response: Option<PendingResponse> = None;
 
     for ev in &events[..count] {
-        let fd = ev.u64 as c_int;
-        if fd == l.wake_fd {
+        let token = ev.u64;
+        if token == WAKE_TOKEN {
             let mut buf = 0u64;
             unsafe { libc::read(l.wake_fd, (&raw mut buf).cast(), size_of::<u64>()) };
             woke = true;
@@ -509,37 +559,43 @@ unsafe extern "C" fn alooper_poll_once(
             }
         }
 
-        let entry = l
-            .state
-            .lock()
-            .unwrap()
-            .fds
-            .get(&fd)
-            .map(|e| (e.generation, e.ident, e.callback, e.data));
-        if let Some((generation, ident, cb, data)) = entry {
-            if let Some(func) = cb {
-                if unsafe { func(fd, aevents, data) } == 0 {
-                    let mut st = l.state.lock().unwrap();
-                    remove_fd_locked(&l, &mut st, fd, Some(generation));
-                }
-                had_callback = true;
+        let callback_job = {
+            let mut st = l.state.lock().unwrap();
+            let Some(&fd) = st.tokens.get(&token) else {
+                continue;
+            };
+            let Some((ident, callback, data)) = st
+                .fds
+                .get(&fd)
+                .filter(|e| e.generation == token)
+                .map(|e| (e.ident, e.callback, e.data))
+            else {
+                continue;
+            };
+            if let Some(func) = callback {
+                Some((fd, func, data))
             } else {
-                let resp = PendingResponse {
+                st.pending.push_back(PendingResponse {
+                    generation: token,
                     fd,
                     ident,
                     events: aevents,
                     data,
-                };
-                if first_response.is_none() {
-                    first_response = Some(resp);
-                } else {
-                    l.state.lock().unwrap().pending.push_back(resp);
-                }
+                });
+                None
             }
+        };
+
+        if let Some((fd, func, data)) = callback_job {
+            if unsafe { func(fd, aevents, data) } == 0 {
+                let mut st = l.state.lock().unwrap();
+                remove_fd_locked(&l, &mut st, fd, Some(token));
+            }
+            had_callback = true;
         }
     }
 
-    if let Some(resp) = first_response {
+    if let Some(resp) = l.state.lock().unwrap().pop_valid_pending() {
         unsafe { write_poll_out(resp, out_fd, out_events, out_data) }
     } else if had_callback {
         ALOOPER_POLL_CALLBACK
@@ -649,7 +705,7 @@ mod tests {
     #[test]
     fn alooper_prepare_wake_and_poll() {
         std::thread::spawn(|| {
-            prepare_thread_looper();
+            prepare_thread_looper().unwrap();
             let looper = unsafe { alooper_for_thread() };
             assert!(!looper.is_null());
             unsafe { alooper_wake(looper) };
@@ -804,7 +860,7 @@ mod tests {
         assert_ne!(unsafe { libc::fcntl(epoll_fd, libc::F_GETFD) }, -1);
         assert_ne!(unsafe { libc::fcntl(wake_fd, libc::F_GETFD) }, -1);
 
-        unsafe { alooper_release(ptr::without_provenance_mut(ptr_val)) };
+        unsafe { alooper_release(ptr::with_exposed_provenance_mut(ptr_val)) };
 
         // released, both fds closed
     }

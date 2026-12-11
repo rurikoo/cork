@@ -1,11 +1,12 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::SymTable;
 use super::android::{FAKE_NATIVE_WINDOW_ADDR, FAKE_WINDOW_HEIGHT, FAKE_WINDOW_WIDTH};
 
+const EGL_DONT_CARE: i32 = -1;
 const EGL_NONE: i32 = 0x3038;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
@@ -30,6 +31,7 @@ struct HostEglFns {
 
 static HOST_EGL_FNS: OnceLock<HostEglFns> = OnceLock::new();
 static EGL_SWAP_COUNT: AtomicU64 = AtomicU64::new(0);
+static HEADLESS_SURFACE: AtomicBool = AtomicBool::new(true);
 
 unsafe extern "C" {
     static mut stdout: *mut libc::FILE;
@@ -54,7 +56,13 @@ fn patch_surface_type(attrib_list: *const i32, clear_window: bool) -> Vec<i32> {
             let val = unsafe { *attrib_list.add(i + 1) };
             if key == EGL_SURFACE_TYPE {
                 saw_surface_type = true;
-                let next = if clear_window {
+                let next = if val == EGL_DONT_CARE {
+                    if clear_window {
+                        EGL_PBUFFER_BIT
+                    } else {
+                        EGL_WINDOW_BIT | EGL_PBUFFER_BIT
+                    }
+                } else if clear_window {
                     (val & !EGL_WINDOW_BIT) | EGL_PBUFFER_BIT
                 } else {
                     val | EGL_PBUFFER_BIT
@@ -88,7 +96,7 @@ unsafe extern "C" fn egl_choose_config(
     let Some(fns) = HOST_EGL_FNS.get() else {
         return 0;
     };
-    if num_config.is_null() {
+    if num_config.is_null() || !HEADLESS_SURFACE.load(Ordering::Relaxed) {
         return unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) };
     }
 
@@ -192,6 +200,15 @@ mod tests {
         );
         assert_eq!(
             patch_surface_type(ptr::null(), true),
+            vec![EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE]
+        );
+        let dont_care = [EGL_SURFACE_TYPE, EGL_DONT_CARE, EGL_NONE];
+        assert_eq!(
+            patch_surface_type(dont_care.as_ptr(), false),
+            vec![EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_NONE]
+        );
+        assert_eq!(
+            patch_surface_type(dont_care.as_ptr(), true),
             vec![EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE]
         );
     }

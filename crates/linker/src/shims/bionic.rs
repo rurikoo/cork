@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::ffi::{CStr, VaList, c_char, c_int, c_long, c_uint, c_void};
 use std::ptr;
 use std::sync::OnceLock;
@@ -30,22 +29,40 @@ unsafe extern "C" {
     fn getc(stream: *mut libc::FILE) -> c_int;
     fn _setjmp(env: *mut c_void) -> c_int;
     fn _longjmp(env: *mut c_void, val: c_int) -> !;
+    #[cfg(target_arch = "x86_64")]
+    fn strtod_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t) -> f64;
+    #[cfg(target_arch = "aarch64")]
     fn strtold_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t);
 }
 
-// glibc's __cxa_thread_atexit_impl looks up the destructor/DSO in glibc's link_map
-struct ThreadDtorList(Vec<(unsafe extern "C" fn(*mut c_void), *mut c_void)>);
+type DtorEntry = (unsafe extern "C" fn(*mut c_void), *mut c_void);
 
-impl Drop for ThreadDtorList {
-    fn drop(&mut self) {
-        while let Some((dtor, obj)) = self.0.pop() {
-            unsafe { dtor(obj) };
-        }
-    }
+fn thread_dtor_key() -> Option<libc::pthread_key_t> {
+    static KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = 0;
+        let rc = unsafe { libc::pthread_key_create(&raw mut key, Some(run_thread_dtors)) };
+        (rc == 0).then_some(key)
+    })
 }
 
-thread_local! {
-    static THREAD_DTORS: RefCell<ThreadDtorList> = const { RefCell::new(ThreadDtorList(Vec::new())) };
+unsafe extern "C" fn run_thread_dtors(raw: *mut c_void) {
+    if raw.is_null() {
+        return;
+    }
+    let Some(key) = thread_dtor_key() else {
+        return;
+    };
+    unsafe { libc::pthread_setspecific(key, raw) };
+    loop {
+        let next = unsafe { &mut *raw.cast::<Vec<DtorEntry>>() }.pop();
+        let Some((dtor, obj)) = next else {
+            break;
+        };
+        unsafe { dtor(obj) };
+    }
+    unsafe { libc::pthread_setspecific(key, ptr::null()) };
+    drop(unsafe { Box::from_raw(raw.cast::<Vec<DtorEntry>>()) });
 }
 
 unsafe fn unwrap_file(s: *mut c_void) -> *mut libc::FILE {
@@ -90,6 +107,7 @@ fn safe_locale(loc: libc::locale_t) -> libc::locale_t {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
     safe_locale(loc)
 }
@@ -150,7 +168,7 @@ unsafe extern "C" fn bionic_sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_
 #[unsafe(naked)]
 unsafe extern "C" fn bionic_setjmp(_env: *mut c_void) -> c_int {
     core::arch::naked_asm!(
-        "xor esi, esi",
+        "mov esi, 1",
         "jmp {sigsetjmp}",
         sigsetjmp = sym bionic_sigsetjmp,
     );
@@ -159,6 +177,26 @@ unsafe extern "C" fn bionic_setjmp(_env: *mut c_void) -> c_int {
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 unsafe extern "C" fn bionic_setjmp(_env: *mut c_void) -> c_int {
+    core::arch::naked_asm!(
+        "mov w1, #1",
+        "b {sigsetjmp}",
+        sigsetjmp = sym bionic_sigsetjmp,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_underscore_setjmp(_env: *mut c_void) -> c_int {
+    core::arch::naked_asm!(
+        "xor esi, esi",
+        "jmp {sigsetjmp}",
+        sigsetjmp = sym bionic_sigsetjmp,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn bionic_underscore_setjmp(_env: *mut c_void) -> c_int {
     core::arch::naked_asm!(
         "mov w1, #0",
         "b {sigsetjmp}",
@@ -188,26 +226,36 @@ unsafe extern "C" fn bionic_longjmp(env: *mut c_void, val: c_int) -> ! {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
+fn f64_to_f128_bits(v: f64) -> u128 {
+    let bits = v.to_bits();
+    let sign = u128::from(bits >> 63) << 127;
+    let exp = (bits >> 52) & 0x7ff;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        let lz = frac.leading_zeros() - 11;
+        let norm_frac = (frac << lz) & ((1u64 << 52) - 1);
+        let f128_exp = 16_383u128 - 1_022 - u128::from(lz);
+        return sign | (f128_exp << 112) | (u128::from(norm_frac) << 60);
+    }
+    if exp == 0x7ff {
+        return sign | (0x7fffu128 << 112) | (u128::from(frac) << 60);
+    }
+    let f128_exp = u128::from(exp) + (16_383 - 1_023);
+    sign | (f128_exp << 112) | (u128::from(frac) << 60)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
 unsafe extern "C" fn bionic_strtold_l(
-    _nptr: *const c_char,
-    _endptr: *mut *mut c_char,
-    _loc: libc::locale_t,
-) {
-    core::arch::naked_asm!(
-        "push rdi",
-        "push rsi",
-        "sub rsp, 8",
-        "mov rdi, rdx",
-        "call {resolve}",
-        "mov rdx, rax",
-        "add rsp, 8",
-        "pop rsi",
-        "pop rdi",
-        "jmp {target}@PLT",
-        resolve = sym resolve_locale,
-        target = sym strtold_l,
-    );
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    loc: libc::locale_t,
+) -> core::arch::x86_64::__m128i {
+    let val = unsafe { strtod_l(nptr, endptr, safe_locale(loc)) };
+    unsafe { std::mem::transmute::<u128, core::arch::x86_64::__m128i>(f64_to_f128_bits(val)) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -503,7 +551,7 @@ pub fn symbols() -> SymTable {
         fn "freeaddrinfo"(res: *mut RawAddrinfo) { if !res.is_null() { unsafe { swap_addrinfo_list(res); libc::freeaddrinfo(res.cast()); } } },
         // misc ABI / locale guards
         "setjmp" => bionic_setjmp,
-        "_setjmp" => bionic_setjmp,
+        "_setjmp" => bionic_underscore_setjmp,
         "sigsetjmp" => bionic_sigsetjmp,
         "longjmp" => bionic_longjmp,
         "siglongjmp" => bionic_longjmp,
@@ -525,12 +573,20 @@ pub fn symbols() -> SymTable {
             obj: *mut c_void,
             _dso: *mut c_void,
         ) -> c_int {
-            let Some(dtor) = dtor else {
+            let (Some(dtor), Some(key)) = (dtor, thread_dtor_key()) else {
                 return -1;
             };
-            THREAD_DTORS
-                .try_with(|list| list.borrow_mut().0.push((dtor, obj)))
-                .map_or(-1, |()| 0)
+            let cur = unsafe { libc::pthread_getspecific(key) };
+            if cur.is_null() {
+                let raw = Box::into_raw(Box::new(vec![(dtor, obj)])).cast::<c_void>();
+                if unsafe { libc::pthread_setspecific(key, raw) } != 0 {
+                    drop(unsafe { Box::from_raw(raw.cast::<Vec<DtorEntry>>()) });
+                    return -1;
+                }
+            } else {
+                unsafe { &mut *cur.cast::<Vec<DtorEntry>>() }.push((dtor, obj));
+            }
+            0
         },
         stub zero => [
             "__cxa_atexit", "__cxa_finalize", "__register_atfork",
@@ -627,10 +683,22 @@ mod tests {
             let rc = unsafe { bionic_setjmp(env_ptr) };
             if rc == 0 {
                 JUMPED.store(1, Ordering::SeqCst);
+                block_sigusr2(true);
                 unsafe { jump_out(env_ptr, 7) };
             }
             assert_eq!(rc, 7);
             assert_eq!(JUMPED.load(Ordering::SeqCst), 1);
+            assert_eq!(get_sigmask() & bit, 0);
+
+            // bionic _setjmp does not restore signal mask
+            let rc = unsafe { bionic_underscore_setjmp(env_ptr) };
+            if rc == 0 {
+                block_sigusr2(true);
+                unsafe { jump_out(env_ptr, 9) };
+            }
+            assert_eq!(rc, 9);
+            assert_ne!(get_sigmask() & bit, 0);
+            block_sigusr2(false);
 
             // sigsetjmp(env, 1) saves and restores signal mask
             block_sigusr2(false);
@@ -665,25 +733,9 @@ mod tests {
         let input = c"1.0xyz";
         #[cfg(target_arch = "x86_64")]
         {
-            let mut raw = [0u8; 10];
-            unsafe {
-                core::arch::asm!(
-                    "sub rsp, 8",
-                    "push {out}",
-                    "call {func}",
-                    "pop {out}",
-                    "add rsp, 8",
-                    "fstp tbyte ptr [{out}]",
-                    func = sym bionic_strtold_l,
-                    out = in(reg) raw.as_mut_ptr(),
-                    in("rdi") input.as_ptr(),
-                    in("rsi") &raw mut end,
-                    in("rdx") LC_GLOBAL_LOCALE,
-                    clobber_abi("C"),
-                );
-            }
-            // x87 80-bit extended representation of 1.0: significand 0x8000..00, exp 0x3fff
-            assert_eq!(raw, [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
+            let xmm = unsafe { bionic_strtold_l(input.as_ptr(), &raw mut end, LC_GLOBAL_LOCALE) };
+            let raw = unsafe { std::mem::transmute::<core::arch::x86_64::__m128i, u128>(xmm) };
+            assert_eq!(raw, 0x3fff_0000_0000_0000_0000_0000_0000_0000u128);
             assert_eq!(unsafe { CStr::from_ptr(end) }, c"xyz");
         }
         #[cfg(target_arch = "aarch64")]
