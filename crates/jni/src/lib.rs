@@ -13,16 +13,17 @@ pub use usagi;
 struct ProxyJavaVm {
     exposed: jni_sys::JavaVM,
     real_vm: *mut jni_sys::JavaVM,
+    orig_vtable: jni_sys::JNIInvokeInterface_,
     vtable: Box<jni_sys::JNIInvokeInterface_>,
 }
 
-unsafe fn real_from_proxy(vm: *mut jni_sys::JavaVM) -> *mut jni_sys::JavaVM {
-    unsafe { (*vm.cast::<ProxyJavaVm>()).real_vm }
+unsafe fn proxy_ref<'a>(vm: *mut jni_sys::JavaVM) -> &'a ProxyJavaVm {
+    unsafe { &*vm.cast::<ProxyJavaVm>() }
 }
 
 unsafe extern "system" fn proxy_destroy_java_vm(vm: *mut jni_sys::JavaVM) -> jni_sys::jint {
-    let real = unsafe { real_from_proxy(vm) };
-    unsafe { ((**real).v1_4.DestroyJavaVM)(real) }
+    let p = unsafe { proxy_ref(vm) };
+    unsafe { (p.orig_vtable.v1_4.DestroyJavaVM)(p.real_vm) }
 }
 
 unsafe extern "system" fn proxy_attach_current_thread(
@@ -30,13 +31,13 @@ unsafe extern "system" fn proxy_attach_current_thread(
     penv: *mut *mut c_void,
     args: *mut c_void,
 ) -> jni_sys::jint {
-    let real = unsafe { real_from_proxy(vm) };
-    unsafe { ((**real).v1_4.AttachCurrentThread)(real, penv, args) }
+    let p = unsafe { proxy_ref(vm) };
+    unsafe { (p.orig_vtable.v1_4.AttachCurrentThread)(p.real_vm, penv, args) }
 }
 
 unsafe extern "system" fn proxy_detach_current_thread(vm: *mut jni_sys::JavaVM) -> jni_sys::jint {
-    let real = unsafe { real_from_proxy(vm) };
-    unsafe { ((**real).v1_4.DetachCurrentThread)(real) }
+    let p = unsafe { proxy_ref(vm) };
+    unsafe { (p.orig_vtable.v1_4.DetachCurrentThread)(p.real_vm) }
 }
 
 unsafe extern "system" fn proxy_get_env(
@@ -44,8 +45,8 @@ unsafe extern "system" fn proxy_get_env(
     penv: *mut *mut c_void,
     version: jni_sys::jint,
 ) -> jni_sys::jint {
-    let real = unsafe { real_from_proxy(vm) };
-    unsafe { ((**real).v1_4.GetEnv)(real, penv, version) }
+    let p = unsafe { proxy_ref(vm) };
+    unsafe { (p.orig_vtable.v1_4.GetEnv)(p.real_vm, penv, version) }
 }
 
 unsafe extern "system" fn proxy_attach_current_thread_as_daemon(
@@ -53,11 +54,11 @@ unsafe extern "system" fn proxy_attach_current_thread_as_daemon(
     penv: *mut *mut c_void,
     args: *mut c_void,
 ) -> jni_sys::jint {
-    let real = unsafe { real_from_proxy(vm) };
-    unsafe { ((**real).v1_4.AttachCurrentThreadAsDaemon)(real, penv, args) }
+    let p = unsafe { proxy_ref(vm) };
+    unsafe { (p.orig_vtable.v1_4.AttachCurrentThreadAsDaemon)(p.real_vm, penv, args) }
 }
 
-/// wrapper around usagi::Vm for pseudo-JNI
+/// wrapper around `usagi::Vm` for pseudo-JNI
 pub struct JniVm {
     vm: usagi::Vm,
     proxy: Box<ProxyJavaVm>,
@@ -71,6 +72,7 @@ impl JniVm {
     pub fn new() -> Result<Self, usagi::Error> {
         let vm = usagi::Vm::new()?;
         let real_vm = vm.get_java_vm()?.as_ptr();
+        let orig_vtable = unsafe { ptr::read(*real_vm) };
         let mut vtable = Box::new(unsafe { ptr::read(*real_vm) });
         vtable.v1_4.DestroyJavaVM = proxy_destroy_java_vm;
         vtable.v1_4.AttachCurrentThread = proxy_attach_current_thread;
@@ -81,12 +83,13 @@ impl JniVm {
         let proxy = Box::new(ProxyJavaVm {
             exposed: vtable_ptr,
             real_vm,
+            orig_vtable,
             vtable,
         });
         Ok(Self { vm, proxy })
     }
 
-    /// access the underlying usagi::Vm
+    /// access the underlying `usagi::Vm`
     pub fn vm(&self) -> &usagi::Vm {
         &self.vm
     }
@@ -96,13 +99,13 @@ impl JniVm {
         self.vm.env()
     }
 
-    /// retrieve the proxy JavaVM* pointer safe to pass to JNI_OnLoad
+    /// retrieve the proxy `JavaVM*` pointer safe to pass to `JNI_OnLoad`
     pub fn java_vm(&self) -> Result<*mut c_void, usagi::Error> {
         let ptr: *const ProxyJavaVm = &raw const *self.proxy;
         Ok(ptr.cast_mut().cast())
     }
 
-    /// retrieve the raw JNIEnv* pointer for the current thread
+    /// retrieve the raw `JNIEnv`* pointer for the current thread
     pub fn jni_env(&self) -> Result<*mut c_void, usagi::Error> {
         Ok(self.vm.env()?.raw_jni_env().as_ptr().cast())
     }
@@ -185,5 +188,41 @@ mod tests {
             loaded,
             usagi::Output::Class(Some(_)) | usagi::Output::Object(Some(_))
         ));
+
+        let cfg_obj = handles.configuration.as_object(&env).unwrap();
+        let cfg_cls = env.find_class("android/content/res/Configuration").unwrap();
+        assert!(matches!(
+            cfg_cls
+                .field("screenWidthDp", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(640)
+        ));
+        assert!(matches!(
+            cfg_cls
+                .field("screenHeightDp", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(360)
+        ));
+
+        let init_obj = handles.init_params.as_object(&env).unwrap();
+        let init_cls = env
+            .find_class("com/roblox/engine/jni/autovalue/InitParams")
+            .unwrap();
+        let usagi::Output::String(Some(ua)) = init_cls
+            .method("userAgent", "()Ljava/lang/String;")
+            .unwrap()
+            .call(Some(&init_obj), &[])
+            .unwrap()
+        else {
+            panic!("expected userAgent string");
+        };
+        assert_eq!(
+            ua.to_string_lossy().unwrap(),
+            "Roblox/AndroidApp/2.749.1427 (Android 15)"
+        );
     }
 }

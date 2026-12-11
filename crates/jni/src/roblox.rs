@@ -210,8 +210,11 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     let config_cls = env.define_class("android/content/res/Configuration")?;
     config_cls.register_field_getter("orientation", "I", |_, _| Ok(Value::Int(2)))?;
     config_cls.register_field_getter("densityDpi", "I", |_, _| Ok(Value::Int(320)))?;
-    config_cls.register_field_getter("screenWidthDp", "I", |_, _| Ok(Value::Int(960)))?;
-    config_cls.register_field_getter("screenHeightDp", "I", |_, _| Ok(Value::Int(540)))?;
+    let width_dp = cfg.width / 2;
+    let height_dp = cfg.height / 2;
+    config_cls.register_field_getter("screenWidthDp", "I", move |_, _| Ok(Value::Int(width_dp)))?;
+    config_cls
+        .register_field_getter("screenHeightDp", "I", move |_, _| Ok(Value::Int(height_dp)))?;
     config_cls.register_field_getter("fontScale", "F", |_, _| Ok(Value::Float(1.0)))?;
     let ll_ref = locale_list.clone();
     config_cls.register_method(
@@ -606,10 +609,9 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         "()Lcom/roblox/engine/jni/model/PlatformParams;",
         move |env, _, _| Ok(Value::Object(pp_ref.as_object(env)?)),
     )?;
-    init_cls.register_method("userAgent", "()Ljava/lang/String;", |env, _, _| {
-        Ok(Value::String(
-            env.new_string("Roblox/AndroidApp/2.749.1427 (Android 15)")?,
-        ))
+    let user_agent = format!("Roblox/AndroidApp/{} (Android 15)", cfg.roblox_version);
+    init_cls.register_method("userAgent", "()Ljava/lang/String;", move |env, _, _| {
+        Ok(Value::String(env.new_string(&user_agent)?))
     })?;
     init_cls.register_method("isTablet", "()Z", |_, _, _| Ok(Value::Boolean(false)))?;
     init_cls.register_method("isPotato", "()Z", |_, _, _| Ok(Value::Boolean(false)))?;
