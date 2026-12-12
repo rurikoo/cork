@@ -4,7 +4,7 @@ use super::SymTable;
 
 pub fn jnigraphics() -> SymTable {
     shims! {
-        stub zero => [
+        stub neg1 => [
             "AndroidBitmap_getInfo",
             "AndroidBitmap_lockPixels",
             "AndroidBitmap_unlockPixels",
@@ -53,5 +53,20 @@ pub fn mediandk() -> SymTable {
             "AMediaFormat_setBuffer", "AMediaFormat_setFloat", "AMediaFormat_setInt32",
             "AMediaFormat_setString", "AImage_delete", "AImageReader_delete",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_int;
+
+    use super::*;
+
+    #[test]
+    fn jnigraphics_bitmap_stubs_return_error() {
+        for (name, ptr) in jnigraphics() {
+            let f: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(ptr) };
+            assert_eq!(unsafe { f() }, -1, "{name} must not report success");
+        }
     }
 }
