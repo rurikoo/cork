@@ -12,6 +12,31 @@ unsafe extern "C" {
         clockid: libc::clockid_t,
         abs_timeout: *const libc::timespec,
     ) -> c_int;
+    fn pthread_mutex_timedlock(
+        mutex: *mut libc::pthread_mutex_t,
+        abstime: *const libc::timespec,
+    ) -> c_int;
+    fn pthread_cond_clockwait(
+        cond: *mut libc::pthread_cond_t,
+        mutex: *mut libc::pthread_mutex_t,
+        clockid: libc::clockid_t,
+        abstime: *const libc::timespec,
+    ) -> c_int;
+    fn pthread_rwlock_timedrdlock(
+        rwlock: *mut libc::pthread_rwlock_t,
+        abstime: *const libc::timespec,
+    ) -> c_int;
+    fn pthread_rwlock_timedwrlock(
+        rwlock: *mut libc::pthread_rwlock_t,
+        abstime: *const libc::timespec,
+    ) -> c_int;
+    fn pthread_attr_getdetachstate(
+        attr: *const libc::pthread_attr_t,
+        detachstate: *mut c_int,
+    ) -> c_int;
+    fn pthread_attr_setguardsize(attr: *mut libc::pthread_attr_t, guardsize: usize) -> c_int;
+    fn pthread_attr_getguardsize(attr: *const libc::pthread_attr_t, guardsize: *mut usize)
+    -> c_int;
 }
 
 fn sem_invalid() -> c_int {
@@ -194,6 +219,9 @@ pub fn symbols() -> SymTable {
         fn "pthread_mutex_destroy"(m: *mut c_void) -> c_int { unsafe { MutexBox::destroy(m, libc::EINVAL, libc::pthread_mutex_destroy) } },
         fn "pthread_mutex_lock"(m: *mut c_void) -> c_int { if m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_mutex_lock(mutex_ptr(m)) } } },
         fn "pthread_mutex_trylock"(m: *mut c_void) -> c_int { if m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_mutex_trylock(mutex_ptr(m)) } } },
+        fn "pthread_mutex_timedlock"(m: *mut c_void, ts: *const libc::timespec) -> c_int {
+            if m.is_null() || ts.is_null() { libc::EINVAL } else { unsafe { pthread_mutex_timedlock(mutex_ptr(m), ts) } }
+        },
         fn "pthread_mutex_unlock"(m: *mut c_void) -> c_int { if m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_mutex_unlock(mutex_ptr(m)) } } },
 
         fn "pthread_condattr_init"(a: *mut c_long) -> c_int { if a.is_null() { libc::EINVAL } else { unsafe { *a = c_long::from(libc::CLOCK_REALTIME) }; 0 } },
@@ -235,7 +263,10 @@ pub fn symbols() -> SymTable {
             if c.is_null() || m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_cond_wait(cond_ptr(c), mutex_ptr(m)) } }
         },
         fn "pthread_cond_timedwait"(c: *mut c_void, m: *mut c_void, ts: *const libc::timespec) -> c_int {
-            if c.is_null() || m.is_null() { libc::EINVAL } else { unsafe { libc::pthread_cond_timedwait(cond_ptr(c), mutex_ptr(m), ts) } }
+            if c.is_null() || m.is_null() || ts.is_null() { libc::EINVAL } else { unsafe { libc::pthread_cond_timedwait(cond_ptr(c), mutex_ptr(m), ts) } }
+        },
+        fn "pthread_cond_clockwait"(c: *mut c_void, m: *mut c_void, clk: libc::clockid_t, ts: *const libc::timespec) -> c_int {
+            if c.is_null() || m.is_null() || ts.is_null() { libc::EINVAL } else { unsafe { pthread_cond_clockwait(cond_ptr(c), mutex_ptr(m), clk, ts) } }
         },
 
         fn "pthread_rwlock_init"(rw: *mut c_void, _a: *const c_void) -> c_int {
@@ -243,13 +274,31 @@ pub fn symbols() -> SymTable {
         },
         fn "pthread_rwlock_destroy"(rw: *mut c_void) -> c_int { unsafe { RwlockBox::destroy(rw, libc::EINVAL, libc::pthread_rwlock_destroy) } },
         fn "pthread_rwlock_rdlock"(rw: *mut c_void) -> c_int { if rw.is_null() { libc::EINVAL } else { unsafe { libc::pthread_rwlock_rdlock(rwlock_ptr(rw)) } } },
+        fn "pthread_rwlock_tryrdlock"(rw: *mut c_void) -> c_int { if rw.is_null() { libc::EINVAL } else { unsafe { libc::pthread_rwlock_tryrdlock(rwlock_ptr(rw)) } } },
+        fn "pthread_rwlock_timedrdlock"(rw: *mut c_void, ts: *const libc::timespec) -> c_int {
+            if rw.is_null() || ts.is_null() { libc::EINVAL } else { unsafe { pthread_rwlock_timedrdlock(rwlock_ptr(rw), ts) } }
+        },
         fn "pthread_rwlock_wrlock"(rw: *mut c_void) -> c_int { if rw.is_null() { libc::EINVAL } else { unsafe { libc::pthread_rwlock_wrlock(rwlock_ptr(rw)) } } },
+        fn "pthread_rwlock_trywrlock"(rw: *mut c_void) -> c_int { if rw.is_null() { libc::EINVAL } else { unsafe { libc::pthread_rwlock_trywrlock(rwlock_ptr(rw)) } } },
+        fn "pthread_rwlock_timedwrlock"(rw: *mut c_void, ts: *const libc::timespec) -> c_int {
+            if rw.is_null() || ts.is_null() { libc::EINVAL } else { unsafe { pthread_rwlock_timedwrlock(rwlock_ptr(rw), ts) } }
+        },
         fn "pthread_rwlock_unlock"(rw: *mut c_void) -> c_int { if rw.is_null() { libc::EINVAL } else { unsafe { libc::pthread_rwlock_unlock(rwlock_ptr(rw)) } } },
 
         fn "pthread_attr_init"(a: *mut c_void) -> c_int { unsafe { AttrBox::alloc_init(a, libc::EINVAL, |ptr| libc::pthread_attr_init(ptr)) } },
         fn "pthread_attr_destroy"(a: *mut c_void) -> c_int { unsafe { AttrBox::destroy(a, libc::EINVAL, libc::pthread_attr_destroy) } },
         fn "pthread_attr_setdetachstate"(a: *mut c_void, s: c_int) -> c_int { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| libc::pthread_attr_setdetachstate(p, s)) } },
+        fn "pthread_attr_getdetachstate"(a: *const c_void, s: *mut c_int) -> c_int {
+            if s.is_null() { libc::EINVAL } else { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| pthread_attr_getdetachstate(p, s)) } }
+        },
         fn "pthread_attr_setstacksize"(a: *mut c_void, sz: usize) -> c_int { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| libc::pthread_attr_setstacksize(p, sz.max(131_072))) } },
+        fn "pthread_attr_getstacksize"(a: *const c_void, sz: *mut usize) -> c_int {
+            if sz.is_null() { libc::EINVAL } else { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| libc::pthread_attr_getstacksize(p, sz)) } }
+        },
+        fn "pthread_attr_setguardsize"(a: *mut c_void, sz: usize) -> c_int { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| pthread_attr_setguardsize(p, sz)) } },
+        fn "pthread_attr_getguardsize"(a: *const c_void, sz: *mut usize) -> c_int {
+            if sz.is_null() { libc::EINVAL } else { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| pthread_attr_getguardsize(p, sz)) } }
+        },
         fn "pthread_attr_setschedparam"(a: *mut c_void, sp: *const libc::sched_param) -> c_int { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| libc::pthread_attr_setschedparam(p, sp)) } },
         fn "pthread_attr_getstack"(a: *const c_void, addr: *mut *mut c_void, sz: *mut usize) -> c_int { unsafe { AttrBox::get(a).map_or(libc::EINVAL, |p| libc::pthread_attr_getstack(p, addr, sz)) } },
         fn "pthread_getattr_np"(th: libc::pthread_t, a: *mut c_void) -> c_int { unsafe { AttrBox::alloc_init(a, libc::EINVAL, |ptr| libc::pthread_getattr_np(th, ptr)) } },
@@ -438,6 +487,101 @@ mod tests {
             assert_eq!(*libc::__errno_location(), libc::EAGAIN);
             assert_eq!(sem_post(sem), 0);
             assert_eq!(sem_destroy(sem), 0);
+        }
+    }
+
+    #[test]
+    fn extended_pthread_shims_work_on_bionic_slots() {
+        let table = symbols();
+        let find = |name: &str| table.iter().find(|(k, _)| *k == name).unwrap().1;
+        let mut mutex_buf = [0u32; 16];
+        let mut cond_buf = [0u32; 16];
+        let mut rw_buf = [0u32; 16];
+        let mut attr_buf = [0u32; 16];
+        let m = mutex_buf.as_mut_ptr().cast::<c_void>();
+        let c = cond_buf.as_mut_ptr().cast::<c_void>();
+        let rw = rw_buf.as_mut_ptr().cast::<c_void>();
+        let a = attr_buf.as_mut_ptr().cast::<c_void>();
+        let epoch = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+
+        unsafe {
+            let m_timedlock: unsafe extern "C" fn(*mut c_void, *const libc::timespec) -> c_int =
+                std::mem::transmute(find("pthread_mutex_timedlock"));
+            let m_unlock: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_mutex_unlock"));
+            let m_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_mutex_destroy"));
+            let c_clockwait: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                libc::clockid_t,
+                *const libc::timespec,
+            ) -> c_int = std::mem::transmute(find("pthread_cond_clockwait"));
+            let c_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_cond_destroy"));
+            let rw_tryrd: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_tryrdlock"));
+            let rw_trywr: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_trywrlock"));
+            let rw_timedrd: unsafe extern "C" fn(*mut c_void, *const libc::timespec) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_timedrdlock"));
+            let rw_timedwr: unsafe extern "C" fn(*mut c_void, *const libc::timespec) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_timedwrlock"));
+            let rw_unlock: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_unlock"));
+            let rw_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_rwlock_destroy"));
+            let a_init: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_attr_init"));
+            let a_setdetach: unsafe extern "C" fn(*mut c_void, c_int) -> c_int =
+                std::mem::transmute(find("pthread_attr_setdetachstate"));
+            let a_getdetach: unsafe extern "C" fn(*const c_void, *mut c_int) -> c_int =
+                std::mem::transmute(find("pthread_attr_getdetachstate"));
+            let a_setstack: unsafe extern "C" fn(*mut c_void, usize) -> c_int =
+                std::mem::transmute(find("pthread_attr_setstacksize"));
+            let a_getstack: unsafe extern "C" fn(*const c_void, *mut usize) -> c_int =
+                std::mem::transmute(find("pthread_attr_getstacksize"));
+            let a_setguard: unsafe extern "C" fn(*mut c_void, usize) -> c_int =
+                std::mem::transmute(find("pthread_attr_setguardsize"));
+            let a_getguard: unsafe extern "C" fn(*const c_void, *mut usize) -> c_int =
+                std::mem::transmute(find("pthread_attr_getguardsize"));
+            let a_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+                std::mem::transmute(find("pthread_attr_destroy"));
+
+            assert_eq!(m_timedlock(m, &raw const epoch), 0);
+            assert_eq!(
+                c_clockwait(c, m, libc::CLOCK_MONOTONIC, &raw const epoch),
+                libc::ETIMEDOUT
+            );
+            assert_eq!(m_unlock(m), 0);
+            assert_eq!(c_destroy(c), 0);
+            assert_eq!(m_destroy(m), 0);
+
+            assert_eq!(rw_tryrd(rw), 0);
+            assert_eq!(rw_trywr(rw), libc::EBUSY);
+            assert_eq!(rw_timedwr(rw, &raw const epoch), libc::ETIMEDOUT);
+            assert_eq!(rw_unlock(rw), 0);
+            assert_eq!(rw_timedrd(rw, &raw const epoch), 0);
+            assert_eq!(rw_unlock(rw), 0);
+            assert_eq!(rw_destroy(rw), 0);
+
+            assert_eq!(a_init(a), 0);
+            assert_eq!(a_setdetach(a, libc::PTHREAD_CREATE_DETACHED), 0);
+            let mut detach = 0;
+            assert_eq!(a_getdetach(a, &raw mut detach), 0);
+            assert_eq!(detach, libc::PTHREAD_CREATE_DETACHED);
+            assert_eq!(a_setstack(a, 262_144), 0);
+            let mut stack = 0;
+            assert_eq!(a_getstack(a, &raw mut stack), 0);
+            assert_eq!(stack, 262_144);
+            assert_eq!(a_setguard(a, 8192), 0);
+            let mut guard = 0;
+            assert_eq!(a_getguard(a, &raw mut guard), 0);
+            assert_eq!(guard, 8192);
+            assert_eq!(a_destroy(a), 0);
         }
     }
 }
