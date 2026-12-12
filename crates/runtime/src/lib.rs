@@ -5,7 +5,8 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-pub mod aurora;
+#[cfg(feature = "miko")]
+pub use miko;
 
 pub fn initialize_config_dir() -> io::Result<PathBuf> {
     if let Some(proj_dirs) = ProjectDirs::from("owo", "cork", "cork") {
@@ -34,6 +35,18 @@ fn compute_file_crc32(path: &Path) -> io::Result<u32> {
     }
 
     Ok(hasher.finalize())
+}
+
+/// returns true if the APK archive contains `lib/<abi>/<lib_name>`
+pub fn apk_has_library(apk_path: &Path, abi: &str, lib_name: &str) -> bool {
+    let Ok(file) = File::open(apk_path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let target = format!("lib/{abi}/{lib_name}");
+    archive.by_name(&target).is_ok()
 }
 
 pub fn extract_libraries(

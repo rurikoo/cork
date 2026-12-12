@@ -6,16 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["miko"]
+miko = ["dep:miko"]
+
 [dependencies]
 directories.workspace = true
 zip.workspace = true
 crc32fast.workspace = true
-serde.workspace = true
-reqwest.workspace = true
-anyhow.workspace = true
-gpapi.workspace = true
-tokio.workspace = true
-is_ci.workspace = true
+miko = { workspace = true, optional = true }
 
 [lints]
 workspace = true

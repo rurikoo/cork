@@ -23,17 +23,15 @@ name = "cork"
 [workspace.dependencies]
 clap = { version = "4.6.7", features = ["derive", "cargo"] }
 gtk4 = { version = "0.11.5", features = ["v4_14"] }
-reqwest = { version = "0.13.5", features = ["json", "blocking"] }
-tokio = { version = "1.53.2", features = ["rt-multi-thread"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-gpapi = "6.1.0"
 anyhow = "1.0.104"
 directories = "6.0.0"
 zip = "9.0.0"
 crc32fast = "1.5.2"
 libc = "0.2.190"
-is_ci = "1.2.0"
+jni-sys = "0.4.1"
+melon = { git = "https://github.com/rurikoo/melon" }
+miko = { git = "https://github.com/rurikoo/miko" }
+usagi = { git = "https://github.com/rurikoo/usagi" }
 jni = { path = "crates/jni" }
 linker = { path = "crates/linker" }
 runtime = { path = "crates/runtime" }
