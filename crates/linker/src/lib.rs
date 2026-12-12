@@ -72,24 +72,17 @@ impl AndroidLoader {
         Ok((idx, unresolved))
     }
 
-    /// invoke `JNI_OnLoad` on a loaded library by index, returning the JNI version (or 0 if absent)
-    pub fn call_jni_onload(&self, idx: usize) -> Result<i32, String> {
+    fn invoke_jni_onload(
+        &self,
+        onload: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    ) -> Result<i32, String> {
+        let Some(func) = onload else {
+            return Ok(0);
+        };
         let java_vm = self
             .vm
             .java_vm()
             .map_err(|e| format!("JavaVM unavailable: {e}"))?;
-
-        let onload: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32> = {
-            let loaded = self.loaded.lock().unwrap();
-            let lib = loaded
-                .get(idx)
-                .ok_or_else(|| format!("invalid library handle index {idx}"))?;
-            unsafe { lib.symbol("JNI_OnLoad").ok() }
-        };
-
-        let Some(func) = onload else {
-            return Ok(0);
-        };
         let ver = unsafe { func(java_vm, ptr::null_mut()) };
         if !matches!(
             ver,
@@ -104,10 +97,27 @@ impl AndroidLoader {
         Ok(ver)
     }
 
+    /// invoke `JNI_OnLoad` on a loaded library by index, returning the JNI version (or 0 if absent)
+    pub fn call_jni_onload(&self, idx: usize) -> Result<i32, String> {
+        let onload = {
+            let loaded = self.loaded.lock().unwrap();
+            let lib = loaded
+                .get(idx)
+                .ok_or_else(|| format!("invalid library handle index {idx}"))?;
+            unsafe { lib.symbol("JNI_OnLoad").ok() }
+        };
+        self.invoke_jni_onload(onload)
+    }
+
     /// load an android native library (.so) and invoke its `JNI_OnLoad`
     pub fn load_library(&self, path: &Path) -> Result<i32, String> {
-        let (idx, _) = self.open_library(path)?;
-        self.call_jni_onload(idx)
+        let _ = self.resolver.scan_and_resolve_file(path);
+        let lib = unsafe { self.linker.open(path, OpenFlags::NOW | OpenFlags::GLOBAL) }
+            .map_err(|e| format!("melon failed to load {}: {e}", path.display()))?;
+        let onload = unsafe { lib.symbol("JNI_OnLoad").ok() };
+        let ver = self.invoke_jni_onload(onload)?;
+        self.loaded.lock().unwrap().push(lib);
+        Ok(ver)
     }
 
     /// look up a raw symbol address in a loaded library by index

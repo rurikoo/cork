@@ -37,6 +37,18 @@ fn compute_file_crc32(path: &Path) -> io::Result<u32> {
     Ok(hasher.finalize())
 }
 
+/// returns true if the APK archive contains `lib/<abi>/<lib_name>`
+pub fn apk_has_library(apk_path: &Path, abi: &str, lib_name: &str) -> bool {
+    let Ok(file) = File::open(apk_path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let target = format!("lib/{abi}/{lib_name}");
+    archive.by_name(&target).is_ok()
+}
+
 pub fn extract_libraries(
     apk_path: &Path,
     dest_dir: &Path,

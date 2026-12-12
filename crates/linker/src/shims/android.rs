@@ -599,7 +599,7 @@ unsafe extern "C" fn alooper_poll_once(
         unsafe { write_poll_out(resp, out_fd, out_events, out_data) }
     } else if had_callback {
         ALOOPER_POLL_CALLBACK
-    } else if woke {
+    } else if woke || count > 0 {
         ALOOPER_POLL_WAKE
     } else {
         ALOOPER_POLL_TIMEOUT

@@ -29,41 +29,18 @@ unsafe extern "C" {
     fn getc(stream: *mut libc::FILE) -> c_int;
     fn _setjmp(env: *mut c_void) -> c_int;
     fn _longjmp(env: *mut c_void, val: c_int) -> !;
+    fn __cxa_thread_atexit_impl(
+        dtor: unsafe extern "C" fn(*mut c_void),
+        obj: *mut c_void,
+        dso_handle: *mut c_void,
+    ) -> c_int;
     #[cfg(target_arch = "x86_64")]
     fn strtod_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t) -> f64;
     #[cfg(target_arch = "aarch64")]
     fn strtold_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t);
 }
 
-type DtorEntry = (unsafe extern "C" fn(*mut c_void), *mut c_void);
-
-fn thread_dtor_key() -> Option<libc::pthread_key_t> {
-    static KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
-    *KEY.get_or_init(|| {
-        let mut key = 0;
-        let rc = unsafe { libc::pthread_key_create(&raw mut key, Some(run_thread_dtors)) };
-        (rc == 0).then_some(key)
-    })
-}
-
-unsafe extern "C" fn run_thread_dtors(raw: *mut c_void) {
-    if raw.is_null() {
-        return;
-    }
-    let Some(key) = thread_dtor_key() else {
-        return;
-    };
-    unsafe { libc::pthread_setspecific(key, raw) };
-    loop {
-        let next = unsafe { &mut *raw.cast::<Vec<DtorEntry>>() }.pop();
-        let Some((dtor, obj)) = next else {
-            break;
-        };
-        unsafe { dtor(obj) };
-    }
-    unsafe { libc::pthread_setspecific(key, ptr::null()) };
-    drop(unsafe { Box::from_raw(raw.cast::<Vec<DtorEntry>>()) });
-}
+static HOST_DSO_ANCHOR: u8 = 0;
 
 unsafe fn unwrap_file(s: *mut c_void) -> *mut libc::FILE {
     let p = s as usize;
@@ -573,20 +550,14 @@ pub fn symbols() -> SymTable {
             obj: *mut c_void,
             _dso: *mut c_void,
         ) -> c_int {
-            let (Some(dtor), Some(key)) = (dtor, thread_dtor_key()) else {
+            let Some(dtor) = dtor else {
                 return -1;
             };
-            let cur = unsafe { libc::pthread_getspecific(key) };
-            if cur.is_null() {
-                let raw = Box::into_raw(Box::new(vec![(dtor, obj)])).cast::<c_void>();
-                if unsafe { libc::pthread_setspecific(key, raw) } != 0 {
-                    drop(unsafe { Box::from_raw(raw.cast::<Vec<DtorEntry>>()) });
-                    return -1;
-                }
-            } else {
-                unsafe { &mut *cur.cast::<Vec<DtorEntry>>() }.push((dtor, obj));
+            // pass a non-null host symbol so glibc initializes its per-thread link_map cache
+            // on fresh pthread_create threads while still running in the C++ TLS exit phase
+            unsafe {
+                __cxa_thread_atexit_impl(dtor, obj, (&raw const HOST_DSO_ANCHOR).cast_mut().cast())
             }
-            0
         },
         stub zero => [
             "__cxa_atexit", "__cxa_finalize", "__register_atfork",
@@ -678,7 +649,8 @@ mod tests {
             let env_ptr = env.as_mut_ptr().cast::<c_void>();
             let bit = 1u64 << (libc::SIGUSR2 - 1);
 
-            // plain setjmp / longjmp works
+            // plain setjmp / longjmp saves and restores signal mask
+            block_sigusr2(false);
             JUMPED.store(0, Ordering::SeqCst);
             let rc = unsafe { bionic_setjmp(env_ptr) };
             if rc == 0 {
@@ -762,19 +734,66 @@ mod tests {
 
     #[test]
     fn cxa_thread_atexit_runs_destructor_on_thread_exit() {
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn dtor(obj: *mut c_void) {
-            assert_eq!(obj as usize, 0x1234);
-            CALLS.fetch_add(1, Ordering::SeqCst);
-        }
-
-        let reg: unsafe extern "C" fn(
+        type RegFn = unsafe extern "C" fn(
             Option<unsafe extern "C" fn(*mut c_void)>,
             *mut c_void,
             *mut c_void,
-        ) -> c_int = unsafe { std::mem::transmute(find_sym("__cxa_thread_atexit_impl")) };
+        ) -> c_int;
 
-        // also test a destructor outside glibc's link_map
+        struct ThreadCtx {
+            reg: RegFn,
+            jit_dtor: unsafe extern "C" fn(*mut c_void),
+            flag_ptr: *mut c_void,
+            page: *mut c_void,
+            posix_key: libc::pthread_key_t,
+        }
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SAW_POSIX_KEY: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn nested_dtor(obj: *mut c_void) {
+            assert_eq!(obj as usize, 0x5678);
+            NESTED_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe extern "C" fn dtor(obj: *mut c_void) {
+            let ctx = unsafe { &*obj.cast::<ThreadCtx>() };
+            if unsafe { libc::pthread_getspecific(ctx.posix_key) } as usize == 0xbeef {
+                SAW_POSIX_KEY.fetch_add(1, Ordering::SeqCst);
+            }
+            assert_eq!(
+                unsafe {
+                    (ctx.reg)(
+                        Some(nested_dtor),
+                        ptr::without_provenance_mut(0x5678),
+                        ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        extern "C" fn thread_main(arg: *mut c_void) -> *mut c_void {
+            let ctx = unsafe { &*arg.cast::<ThreadCtx>() };
+            assert_eq!(
+                unsafe {
+                    libc::pthread_setspecific(ctx.posix_key, ptr::without_provenance(0xbeef))
+                },
+                0
+            );
+            assert_eq!(unsafe { (ctx.reg)(Some(dtor), arg, ptr::null_mut()) }, 0);
+            assert_eq!(
+                unsafe { (ctx.reg)(Some(ctx.jit_dtor), ctx.flag_ptr, ctx.page) },
+                0
+            );
+            ptr::null_mut()
+        }
+
+        let reg: RegFn = unsafe { std::mem::transmute(find_sym("__cxa_thread_atexit_impl")) };
+
+        // also test a destructor outside glibc's link_map on a fresh pthread_create thread
         #[cfg(target_arch = "x86_64")]
         let code: &[u8] = &[0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, 0xc3]; // mov dword ptr [rdi], 1; ret
         #[cfg(target_arch = "aarch64")]
@@ -796,36 +815,39 @@ mod tests {
         assert_ne!(page, libc::MAP_FAILED);
         unsafe { ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len()) };
         let jit_dtor: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(page) };
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let flag_ptr = std::sync::Arc::as_ptr(&flag) as usize;
-        let page_addr = page as usize;
+        let flag = std::sync::atomic::AtomicU32::new(0);
 
-        std::thread::spawn(move || {
-            assert_eq!(
-                unsafe {
-                    reg(
-                        Some(dtor),
-                        ptr::without_provenance_mut(0x1234),
-                        ptr::null_mut(),
-                    )
-                },
-                0
-            );
-            assert_eq!(
-                unsafe {
-                    reg(
-                        Some(jit_dtor),
-                        ptr::without_provenance_mut(flag_ptr),
-                        ptr::without_provenance_mut(page_addr),
-                    )
-                },
-                0
-            );
-        })
-        .join()
-        .unwrap();
+        let mut posix_key = 0;
+        assert_eq!(
+            unsafe { libc::pthread_key_create(&raw mut posix_key, None) },
+            0
+        );
+
+        let mut ctx = ThreadCtx {
+            reg,
+            jit_dtor,
+            flag_ptr: (&raw const flag).cast_mut().cast(),
+            page,
+            posix_key,
+        };
+        let mut tid: libc::pthread_t = 0;
+        assert_eq!(
+            unsafe {
+                libc::pthread_create(
+                    &raw mut tid,
+                    ptr::null(),
+                    thread_main,
+                    (&raw mut ctx).cast(),
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::pthread_join(tid, ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { libc::pthread_key_delete(posix_key) }, 0);
 
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(NESTED_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SAW_POSIX_KEY.load(Ordering::SeqCst), 1);
         assert_eq!(flag.load(Ordering::SeqCst), 1);
         unsafe { libc::munmap(page, 4096) };
     }

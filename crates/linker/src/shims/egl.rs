@@ -7,6 +7,7 @@ use super::SymTable;
 use super::android::{FAKE_NATIVE_WINDOW_ADDR, FAKE_WINDOW_HEIGHT, FAKE_WINDOW_WIDTH};
 
 const EGL_DONT_CARE: i32 = -1;
+const EGL_CONFIG_ID: i32 = 0x3028;
 const EGL_NONE: i32 = 0x3038;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
@@ -16,6 +17,7 @@ const EGL_WIDTH: i32 = 0x3057;
 
 type EglChooseConfigFn =
     unsafe extern "C" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> c_uint;
+type EglGetConfigAttribFn = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> c_uint;
 type EglCreateWindowSurfaceFn =
     unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *const i32) -> *mut c_void;
 type EglCreatePbufferSurfaceFn =
@@ -24,6 +26,7 @@ type EglSwapBuffersFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint
 
 struct HostEglFns {
     choose_config: EglChooseConfigFn,
+    get_config_attrib: EglGetConfigAttribFn,
     create_window_surface: EglCreateWindowSurfaceFn,
     create_pbuffer_surface: EglCreatePbufferSurfaceFn,
     swap_buffers: EglSwapBuffersFn,
@@ -86,6 +89,31 @@ fn patch_surface_type(attrib_list: *const i32, clear_window: bool) -> Vec<i32> {
     patched
 }
 
+fn has_exact_config_id(attrib_list: *const i32) -> bool {
+    if attrib_list.is_null() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 128 {
+        let key = unsafe { *attrib_list.add(i) };
+        if key == EGL_NONE {
+            break;
+        }
+        let val = unsafe { *attrib_list.add(i + 1) };
+        if key == EGL_CONFIG_ID && val != EGL_DONT_CARE {
+            return true;
+        }
+        i += 2;
+    }
+    false
+}
+
+unsafe fn config_supports_pbuffer(fns: &HostEglFns, dpy: *mut c_void, cfg: *mut c_void) -> bool {
+    let mut surf = 0i32;
+    let ok = unsafe { (fns.get_config_attrib)(dpy, cfg, EGL_SURFACE_TYPE, &raw mut surf) != 0 };
+    ok && (surf & EGL_PBUFFER_BIT) != 0
+}
+
 unsafe extern "C" fn egl_choose_config(
     dpy: *mut c_void,
     attrib_list: *const i32,
@@ -100,17 +128,36 @@ unsafe extern "C" fn egl_choose_config(
         return unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) };
     }
 
+    // EGL ignores EGL_SURFACE_TYPE when EGL_CONFIG_ID is set, so verify pbuffer support directly
+    if has_exact_config_id(attrib_list) {
+        let mut probe: *mut c_void = ptr::null_mut();
+        let mut probe_count = 0i32;
+        let ok = unsafe {
+            (fns.choose_config)(dpy, attrib_list, &raw mut probe, 1, &raw mut probe_count)
+        };
+        if ok == 0 {
+            return 0;
+        }
+        if probe_count <= 0 || !unsafe { config_supports_pbuffer(fns, dpy, probe) } {
+            unsafe { *num_config = 0 };
+            return ok;
+        }
+        return unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) };
+    }
+
     // fake ANativeWindow uses a pbuffer, so prefer pbuffer-capable configs first
+    let mut last_ok = 0;
     for clear_window in [false, true] {
         let patched = patch_surface_type(attrib_list, clear_window);
         let ok =
             unsafe { (fns.choose_config)(dpy, patched.as_ptr(), configs, config_size, num_config) };
+        last_ok = ok;
         if ok != 0 && unsafe { *num_config } > 0 {
             return ok;
         }
     }
 
-    unsafe { (fns.choose_config)(dpy, attrib_list, configs, config_size, num_config) }
+    last_ok
 }
 
 unsafe extern "C" fn egl_create_window_surface(
@@ -156,14 +203,23 @@ pub unsafe fn symbols(h_libegl: *mut c_void) -> SymTable {
         return Vec::new();
     }
     let choose = unsafe { libc::dlsym(h_libegl, c"eglChooseConfig".as_ptr()) };
+    let get_attrib = unsafe { libc::dlsym(h_libegl, c"eglGetConfigAttrib".as_ptr()) };
     let create_win = unsafe { libc::dlsym(h_libegl, c"eglCreateWindowSurface".as_ptr()) };
     let create_pbuf = unsafe { libc::dlsym(h_libegl, c"eglCreatePbufferSurface".as_ptr()) };
     let swap_bufs = unsafe { libc::dlsym(h_libegl, c"eglSwapBuffers".as_ptr()) };
-    if choose.is_null() || create_win.is_null() || create_pbuf.is_null() || swap_bufs.is_null() {
+    if choose.is_null()
+        || get_attrib.is_null()
+        || create_win.is_null()
+        || create_pbuf.is_null()
+        || swap_bufs.is_null()
+    {
         return Vec::new();
     }
     let _ = HOST_EGL_FNS.set(HostEglFns {
         choose_config: unsafe { std::mem::transmute::<*mut c_void, EglChooseConfigFn>(choose) },
+        get_config_attrib: unsafe {
+            std::mem::transmute::<*mut c_void, EglGetConfigAttribFn>(get_attrib)
+        },
         create_window_surface: unsafe {
             std::mem::transmute::<*mut c_void, EglCreateWindowSurfaceFn>(create_win)
         },

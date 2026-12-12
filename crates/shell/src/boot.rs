@@ -1,8 +1,11 @@
 #![allow(unsafe_code)]
 /// TODO: probably remake this file in future
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -94,6 +97,8 @@ unsafe fn lookup_fn<T: Copy>(loader: &AndroidLoader, lib_idx: usize, name: &str)
 }
 
 fn sync_cacert(src: &Path, dst: &Path) {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
     let Ok(src_bytes) = std::fs::read(src) else {
         return;
     };
@@ -107,8 +112,43 @@ fn sync_cacert(src: &Path, dst: &Path) {
         eprintln!("[boot] failed to create {}: {err}", parent.display());
         return;
     }
-    let tmp = parent.join(format!(".cacert.pem.tmp.{}", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, &src_bytes).and_then(|()| std::fs::rename(&tmp, dst)) {
+
+    let mut staged = None;
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".cacert.pem.tmp.{}.{seq}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                eprintln!(
+                    "[boot] failed to create staging file {}: {err}",
+                    candidate.display()
+                );
+                return;
+            }
+        }
+    }
+    let Some((tmp, mut file)) = staged else {
+        eprintln!(
+            "[boot] failed to allocate staging file in {}",
+            parent.display()
+        );
+        return;
+    };
+
+    let res = file.write_all(&src_bytes).and_then(|()| {
+        drop(file);
+        std::fs::rename(&tmp, dst)
+    });
+    if let Err(err) = res {
         let _ = std::fs::remove_file(&tmp);
         eprintln!(
             "[boot] failed to copy {} to {}: {err}",

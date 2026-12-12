@@ -67,7 +67,7 @@ fn run() -> Result<ExitCode> {
         println!("[dbg] data dir: {}", config_path.display());
     }
 
-    let apks = resolve_apks(matches.get_one::<PathBuf>("apk"), &config_path)?;
+    let apks = resolve_apks(matches.get_one::<PathBuf>("apk"), &config_path, &abi)?;
 
     let lib_dir = config_path.join("lib").join(&abi);
     let assets_dir = config_path.join("assets");
@@ -162,27 +162,44 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_apks(arg: Option<&PathBuf>, config_dir: &Path) -> Result<Vec<PathBuf>> {
+fn resolve_apks(arg: Option<&PathBuf>, config_dir: &Path, abi: &str) -> Result<Vec<PathBuf>> {
     match arg {
         Some(path) => {
             anyhow::ensure!(path.exists(), "APK not found: {}", path.display());
             println!("using APK: {}", path.display());
             Ok(vec![path.clone()])
         }
-        None => ensure_roblox_apks(config_dir),
+        None => ensure_roblox_apks(config_dir, abi),
     }
 }
 
-fn ensure_roblox_apks(config_dir: &Path) -> Result<Vec<PathBuf>> {
+#[cfg(feature = "miko")]
+fn download_profile_for_abi(abi: &str) -> Result<&'static str> {
+    match abi {
+        "x86_64" => Ok("google_kiwi_x86_64"),
+        "arm64-v8a" => Ok("px_9a"),
+        _ => anyhow::bail!("no builtin Play download profile for ABI `{abi}` (pass --apk <PATH>)"),
+    }
+}
+
+fn ensure_roblox_apks(config_dir: &Path, abi: &str) -> Result<Vec<PathBuf>> {
     let pkg_dir = config_dir.join(ROBLOX_PKG);
     let mut apks = find_apks(&pkg_dir);
 
     #[cfg(feature = "miko")]
-    if apks.is_empty() {
-        println!("downloading APK from google play");
+    if apks.is_empty()
+        || !apks
+            .iter()
+            .any(|p| runtime::apk_has_library(p, abi, "libroblox.so"))
+    {
+        let profile = download_profile_for_abi(abi)?;
+        for stale in &apks {
+            let _ = fs::remove_file(stale);
+        }
+        println!("downloading APK from google play (profile `{profile}` for `{abi}`)");
         runtime::miko::download_apk(
             ROBLOX_PKG,
-            runtime::miko::DeviceSource::Builtin("px_9a"),
+            runtime::miko::DeviceSource::Builtin(profile),
             None,
             config_dir,
         )?;
@@ -192,6 +209,12 @@ fn ensure_roblox_apks(config_dir: &Path) -> Result<Vec<PathBuf>> {
     anyhow::ensure!(
         !apks.is_empty(),
         "no .apk files found in {} (pass --apk <PATH>)",
+        pkg_dir.display()
+    );
+    anyhow::ensure!(
+        apks.iter()
+            .any(|p| runtime::apk_has_library(p, abi, "libroblox.so")),
+        "cached APKs in {} do not contain lib/{abi}/libroblox.so (pass --apk <PATH>)",
         pkg_dir.display()
     );
 
