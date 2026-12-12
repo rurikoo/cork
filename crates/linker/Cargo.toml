@@ -8,11 +8,9 @@ repository.workspace = true
 
 [dependencies]
 jni.workspace = true
+jni-sys.workspace = true
 libc.workspace = true
+melon.workspace = true
 
 [lints]
 workspace = true
-
-[build-dependencies]
-cc = { version = "1.6.0", features = ["parallel"] }
-cmake = "0.1.58"
