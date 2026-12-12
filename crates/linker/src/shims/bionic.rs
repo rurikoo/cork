@@ -116,19 +116,35 @@ unsafe extern "C" fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
     safe_locale(loc)
 }
 
+fn bionic_to_glibc_sigset(mask: u64) -> libc::sigset_t {
+    const {
+        assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+    }
+    let mut out: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        ptr::copy_nonoverlapping(mask.to_ne_bytes().as_ptr(), (&raw mut out).cast::<u8>(), 8);
+    }
+    out
+}
+
+fn glibc_to_bionic_sigset(set: &libc::sigset_t) -> u64 {
+    const {
+        assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+    }
+    let mut bytes = [0u8; 8];
+    unsafe {
+        ptr::copy_nonoverlapping(ptr::from_ref(set).cast::<u8>(), bytes.as_mut_ptr(), 8);
+    }
+    u64::from_ne_bytes(bytes)
+}
+
 unsafe extern "C" fn bionic_sigsetjmp_prepare(env: *mut u8, savemask: c_int) {
     unsafe {
         let flag = env.add(SIGMASK_FLAG_OFFSET);
         if savemask != 0 {
-            let mut mask = 0u64;
-            let rc = libc::syscall(
-                libc::SYS_rt_sigprocmask,
-                libc::SIG_SETMASK,
-                ptr::null::<u64>(),
-                &raw mut mask,
-                8usize,
-            );
-            if rc == 0 {
+            let mut g_old: libc::sigset_t = std::mem::zeroed();
+            if libc::pthread_sigmask(libc::SIG_SETMASK, ptr::null(), &raw mut g_old) == 0 {
+                let mask = glibc_to_bionic_sigset(&g_old);
                 ptr::copy_nonoverlapping(
                     mask.to_ne_bytes().as_ptr(),
                     env.add(SIGMASK_VAL_OFFSET),
@@ -216,14 +232,8 @@ unsafe extern "C" fn bionic_longjmp(env: *mut c_void, val: c_int) -> ! {
         if u64::from_ne_bytes(flag_bytes) == SIGMASK_SAVED_MAGIC {
             let mut mask_bytes = [0u8; 8];
             ptr::copy_nonoverlapping(base.add(SIGMASK_VAL_OFFSET), mask_bytes.as_mut_ptr(), 8);
-            let mask = u64::from_ne_bytes(mask_bytes);
-            libc::syscall(
-                libc::SYS_rt_sigprocmask,
-                libc::SIG_SETMASK,
-                &raw const mask,
-                ptr::null_mut::<u64>(),
-                8usize,
-            );
+            let g_set = bionic_to_glibc_sigset(u64::from_ne_bytes(mask_bytes));
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const g_set, ptr::null_mut());
         }
         _longjmp(env, val)
     }
@@ -329,12 +339,7 @@ unsafe extern "C" fn bionic_sigaction(
         } else {
             Some(unsafe { std::mem::transmute::<usize, extern "C" fn()>(a.sa_restorer) })
         };
-        unsafe { libc::sigemptyset(&raw mut g_act.sa_mask) };
-        for sig in 1..=64 {
-            if (a.sa_mask & (1u64 << (sig - 1))) != 0 {
-                unsafe { libc::sigaddset(&raw mut g_act.sa_mask, sig) };
-            }
-        }
+        g_act.sa_mask = bionic_to_glibc_sigset(a.sa_mask);
         &raw const g_act
     };
 
@@ -346,17 +351,11 @@ unsafe extern "C" fn bionic_sigaction(
 
     let rc = unsafe { libc::sigaction(signum, act_ptr, old_ptr) };
     if rc == 0 && !oldact.is_null() {
-        let mut mask = 0u64;
-        for sig in 1..=64 {
-            if unsafe { libc::sigismember(&raw const g_old.sa_mask, sig) } == 1 {
-                mask |= 1u64 << (sig - 1);
-            }
-        }
         unsafe {
             (*oldact).sa_flags = g_old.sa_flags;
             (*oldact).pad = 0;
             (*oldact).sa_handler = g_old.sa_sigaction;
-            (*oldact).sa_mask = mask;
+            (*oldact).sa_mask = glibc_to_bionic_sigset(&g_old.sa_mask);
             (*oldact).sa_restorer = g_old.sa_restorer.map_or(0, |f| f as usize);
         }
     }
@@ -563,7 +562,23 @@ unsafe extern "C" fn bionic_sigismember(set: *const u64, sig: c_int) -> c_int {
 }
 
 unsafe extern "C" fn bionic_sigprocmask(how: c_int, set: *const u64, oldset: *mut u64) -> c_int {
-    unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, oldset, 8usize) as c_int }
+    let g_set = (!set.is_null()).then(|| bionic_to_glibc_sigset(unsafe { *set }));
+    let mut g_old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::sigprocmask(
+            how,
+            g_set.as_ref().map_or(ptr::null(), ptr::from_ref),
+            if oldset.is_null() {
+                ptr::null_mut()
+            } else {
+                &raw mut g_old
+            },
+        )
+    };
+    if rc == 0 && !oldset.is_null() {
+        unsafe { *oldset = glibc_to_bionic_sigset(&g_old) };
+    }
+    rc
 }
 
 unsafe extern "C" fn bionic_pthread_sigmask(
@@ -571,11 +586,23 @@ unsafe extern "C" fn bionic_pthread_sigmask(
     set: *const u64,
     oldset: *mut u64,
 ) -> c_int {
-    if unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, oldset, 8usize) } == 0 {
-        0
-    } else {
-        unsafe { *libc::__errno_location() }
+    let g_set = (!set.is_null()).then(|| bionic_to_glibc_sigset(unsafe { *set }));
+    let mut g_old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::pthread_sigmask(
+            how,
+            g_set.as_ref().map_or(ptr::null(), ptr::from_ref),
+            if oldset.is_null() {
+                ptr::null_mut()
+            } else {
+                &raw mut g_old
+            },
+        )
+    };
+    if rc == 0 && !oldset.is_null() {
+        unsafe { *oldset = glibc_to_bionic_sigset(&g_old) };
     }
+    rc
 }
 
 unsafe extern "C" fn bionic_assert2(
@@ -632,52 +659,6 @@ unsafe extern "C" fn bionic_system_property_get(name: *const c_char, value: *mut
     len as c_int
 }
 
-unsafe extern "C" fn bionic_sysconf(name: c_int) -> c_long {
-    let sc = match name {
-        0x0000 => libc::_SC_ARG_MAX,
-        0x0005 => libc::_SC_CHILD_MAX,
-        0x0006 => libc::_SC_CLK_TCK,
-        0x000a => libc::_SC_NGROUPS_MAX,
-        0x000b => libc::_SC_OPEN_MAX,
-        0x0026 => libc::_SC_IOV_MAX,
-        0x0027 | 0x0028 => libc::_SC_PAGESIZE,
-        0x0047 => libc::_SC_GETGR_R_SIZE_MAX,
-        0x0048 => libc::_SC_GETPW_R_SIZE_MAX,
-        0x0049 => libc::_SC_LOGIN_NAME_MAX,
-        0x004a => libc::_SC_THREAD_DESTRUCTOR_ITERATIONS,
-        0x004b => libc::_SC_THREAD_KEYS_MAX,
-        0x004c => return 131_072,
-        0x0060 => libc::_SC_NPROCESSORS_CONF,
-        0x0061 => libc::_SC_NPROCESSORS_ONLN,
-        0x0062 => libc::_SC_PHYS_PAGES,
-        0x0063 => libc::_SC_AVPHYS_PAGES,
-        0x0064 => libc::_SC_MONOTONIC_CLOCK,
-        0x006f => libc::_SC_HOST_NAME_MAX,
-        0x008f => libc::_SC_LEVEL1_ICACHE_SIZE,
-        0x0090 => libc::_SC_LEVEL1_ICACHE_ASSOC,
-        0x0091 => libc::_SC_LEVEL1_ICACHE_LINESIZE,
-        0x0092 => libc::_SC_LEVEL1_DCACHE_SIZE,
-        0x0093 => libc::_SC_LEVEL1_DCACHE_ASSOC,
-        0x0094 => libc::_SC_LEVEL1_DCACHE_LINESIZE,
-        0x0095 => libc::_SC_LEVEL2_CACHE_SIZE,
-        0x0096 => libc::_SC_LEVEL2_CACHE_ASSOC,
-        0x0097 => libc::_SC_LEVEL2_CACHE_LINESIZE,
-        0x0098 => libc::_SC_LEVEL3_CACHE_SIZE,
-        0x0099 => libc::_SC_LEVEL3_CACHE_ASSOC,
-        0x009a => libc::_SC_LEVEL3_CACHE_LINESIZE,
-        0x009b => libc::_SC_LEVEL4_CACHE_SIZE,
-        0x009c => libc::_SC_LEVEL4_CACHE_ASSOC,
-        0x009d => libc::_SC_LEVEL4_CACHE_LINESIZE,
-        other => {
-            #[cfg(debug_assertions)]
-            eprintln!("[bionic] unmapped sysconf({other:#x})");
-            unsafe { *libc::__errno_location() = libc::EINVAL };
-            return -1;
-        }
-    };
-    unsafe { libc::sysconf(sc) }
-}
-
 #[repr(C)]
 struct BionicMallinfo {
     fields: [usize; 10],
@@ -728,7 +709,7 @@ pub fn symbols() -> SymTable {
             unsafe { libc::fprintf(stderr, c"Abort message: %s\n".as_ptr(), m); }
         },
         "__system_property_get" => bionic_system_property_get,
-        "sysconf" => bionic_sysconf,
+        "sysconf" => super::sysconf::bionic_sysconf,
         fn "__fread_chk"(buf: *mut c_void, sz: usize, n: usize, s: *mut c_void, _chk: usize) -> usize { unsafe { libc::fread(buf, sz, n, unwrap_file(s)) } },
         fn "__fwrite_chk"(p: *const c_void, sz: usize, n: usize, s: *mut c_void, _chk: usize) -> usize { unsafe { libc::fwrite(p, sz, n, unwrap_file(s)) } },
         fn "__write_chk"(fd: c_int, buf: *const c_void, n: usize, _chk: usize) -> isize { unsafe { libc::write(fd, buf, n) } },
@@ -1170,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn strerror_r_uses_xsi_abi_and_sysconf_rejects_unmapped() {
+    fn strerror_r_uses_xsi_abi() {
         let strerror_r_fn: unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int =
             unsafe { std::mem::transmute(find_sym("strerror_r")) };
         let mut buf = [0 as c_char; 64];
@@ -1183,10 +1164,6 @@ mod tests {
                 .to_bytes()
                 .is_empty()
         );
-
-        assert!(unsafe { bionic_sysconf(0x0027) } > 0);
-        assert_eq!(unsafe { bionic_sysconf(0x7fff) }, -1);
-        assert_eq!(unsafe { *libc::__errno_location() }, libc::EINVAL);
     }
 
     #[test]
@@ -1206,6 +1183,47 @@ mod tests {
         assert!(!find_sym("sigisemptyset64").is_null());
         assert!(!find_sym("sigprocmask64").is_null());
         assert!(!find_sym("pthread_sigmask64").is_null());
+    }
+
+    #[test]
+    fn sigprocmask_and_pthread_sigmask_keep_glibc_internal_signals_unblocked() {
+        std::thread::spawn(|| {
+            let mut full = 0u64;
+            let mut prev = 0u64;
+            let glibc_internal = (1u64 << 31) | (1u64 << 32); // signals 32 (SIGCANCEL) and 33 (SIGSETXID)
+            let usr2_bit = 1u64 << (libc::SIGUSR2 - 1);
+
+            assert_eq!(unsafe { bionic_sigfillset(&raw mut full) }, 0);
+            assert_eq!(
+                unsafe { bionic_sigprocmask(libc::SIG_SETMASK, &raw const full, &raw mut prev) },
+                0
+            );
+            let mask = get_sigmask();
+            assert_eq!(mask & glibc_internal, 0);
+            assert_ne!(mask & usr2_bit, 0);
+            assert_eq!(
+                unsafe { bionic_sigprocmask(libc::SIG_SETMASK, &raw const prev, ptr::null_mut()) },
+                0
+            );
+
+            assert_eq!(
+                unsafe {
+                    bionic_pthread_sigmask(libc::SIG_SETMASK, &raw const full, &raw mut prev)
+                },
+                0
+            );
+            let mask = get_sigmask();
+            assert_eq!(mask & glibc_internal, 0);
+            assert_ne!(mask & usr2_bit, 0);
+            assert_eq!(
+                unsafe {
+                    bionic_pthread_sigmask(libc::SIG_SETMASK, &raw const prev, ptr::null_mut())
+                },
+                0
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

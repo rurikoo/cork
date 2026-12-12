@@ -72,6 +72,7 @@ mod bionic;
 mod egl;
 mod pthread;
 mod stubs;
+mod sysconf;
 
 pub use android::{poll_thread_looper, prepare_thread_looper, set_assets_dir};
 pub use bionic::set_abi;
