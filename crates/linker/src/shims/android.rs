@@ -83,7 +83,7 @@ unsafe extern "C" fn log_assert(
     tag: *const c_char,
     fmt: *const c_char,
     args: ...
-) {
+) -> ! {
     let cond_str = if cond.is_null() { c"".as_ptr() } else { cond };
     unsafe {
         printf(c"[%s] ASSERT(%s): ".as_ptr(), tag_or_default(tag), cond_str);
@@ -92,6 +92,7 @@ unsafe extern "C" fn log_assert(
         }
         putchar(10);
         libc::fflush(stdout);
+        libc::abort();
     }
 }
 
@@ -680,10 +681,13 @@ pub fn libandroid() -> SymTable {
         fn "ANativeWindow_getHeight"(_w: *mut c_void) -> i32 { FAKE_WINDOW_HEIGHT },
         fn "ANativeWindow_getFormat"(_w: *mut c_void) -> i32 { 1 },
 
+        stub neg1 => [
+            "ANativeWindow_lock",
+        ],
         stub zero => [
             "AConfiguration_delete", "AConfiguration_fromAssetManager",
             "ANativeWindow_acquire", "ANativeWindow_release",
-            "ANativeWindow_setBuffersGeometry", "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
+            "ANativeWindow_setBuffersGeometry", "ANativeWindow_unlockAndPost",
             "AHardwareBuffer_acquire", "AHardwareBuffer_release",
         ],
     }
@@ -893,5 +897,20 @@ mod tests {
 
         drop(unsafe { Box::from_raw(asset.cast::<FakeAsset>()) });
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_window_lock_stub_returns_error() {
+        let lock_ptr = libandroid()
+            .into_iter()
+            .find(|(k, _)| *k == "ANativeWindow_lock")
+            .unwrap()
+            .1;
+        let lock_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_int =
+            unsafe { std::mem::transmute(lock_ptr) };
+        assert_eq!(
+            unsafe { lock_fn(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) },
+            -1
+        );
     }
 }

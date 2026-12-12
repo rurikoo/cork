@@ -13,6 +13,7 @@ pub struct RobloxConfig {
     pub base_url: String,
     pub roblox_version: String,
     pub package_name: String,
+    pub abi: String,
     pub width: i32,
     pub height: i32,
 }
@@ -140,7 +141,6 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
             "FINGERPRINT",
             "google/tegu/tegu:15/AP4A.250205.002/12821495:user/release-keys",
         ),
-        ("CPU_ABI", "arm64-v8a"),
         ("CPU_ABI2", ""),
         ("SOC_MODEL", "Tensor G4"),
     ] {
@@ -148,9 +148,14 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
             Ok(Value::String(env.new_string(val)?))
         })?;
     }
-    build.register_static_field_getter("SUPPORTED_ABIS", "[Ljava/lang/String;", |env| {
+    let cpu_abi = cfg.abi.clone();
+    build.register_static_field_getter("CPU_ABI", "Ljava/lang/String;", move |env| {
+        Ok(Value::String(env.new_string(&cpu_abi)?))
+    })?;
+    let supported_abi = cfg.abi.clone();
+    build.register_static_field_getter("SUPPORTED_ABIS", "[Ljava/lang/String;", move |env| {
         let str_cls = env.find_class("java/lang/String")?;
-        let abi = env.new_string("arm64-v8a")?;
+        let abi = env.new_string(&supported_abi)?;
         let arr = env.new_object_array(1, &str_cls, Some(abi.as_object()))?;
         Ok(Value::Array(arr))
     })?;
@@ -316,7 +321,8 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     dsp_cls.register_field_getter("appVersion", "Ljava/lang/String;", move |env, _| {
         Ok(Value::String(env.new_string(&ver)?))
     })?;
-    dsp_cls.register_field_getter("cpu64Bit", "Z", |_, _| Ok(Value::Boolean(true)))?;
+    let cpu_64 = matches!(cfg.abi.as_str(), "arm64-v8a" | "x86_64");
+    dsp_cls.register_field_getter("cpu64Bit", "Z", move |_, _| Ok(Value::Boolean(cpu_64)))?;
     dsp_cls.register_field_getter("deviceName", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("Pixel 9a")?))
     })?;
@@ -349,7 +355,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     dp_cls.register_field_getter("country", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("US")?))
     })?;
-    dp_cls.register_field_getter("cpu64Bit", "Z", |_, _| Ok(Value::Boolean(true)))?;
+    dp_cls.register_field_getter("cpu64Bit", "Z", move |_, _| Ok(Value::Boolean(cpu_64)))?;
     dp_cls.register_field_getter("deviceName", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("Pixel 9a")?))
     })?;

@@ -119,6 +119,7 @@ fn run() -> Result<ExitCode> {
             base_url: "https://www.roblox.com/".to_string(),
             roblox_version: "2.749.1427".to_string(),
             package_name: ROBLOX_PKG.to_string(),
+            abi: abi.clone(),
             width: 1280,
             height: 720,
         };

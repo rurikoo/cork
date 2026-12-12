@@ -1,8 +1,35 @@
+use std::borrow::Cow;
 use std::ffi::{CStr, VaList, c_char, c_int, c_long, c_uint, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use super::SymTable;
+
+const PROP_VALUE_MAX: usize = 92;
+
+static ACTIVE_ABI: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn default_abi() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "arm64-v8a"
+    }
+}
+
+pub fn set_abi(abi: String) {
+    let lock = ACTIVE_ABI.get_or_init(|| RwLock::new(default_abi().to_string()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = abi;
+    }
+}
+
+fn current_abi() -> String {
+    ACTIVE_ABI
+        .get()
+        .and_then(|l| l.read().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| default_abi().to_string())
+}
 
 static mut BIONIC_SF: [[u8; 152]; 3] = [[0; 152]; 3];
 static BIONIC_STACK_CHK_GUARD: usize = 0x595e_9fbd_94fd_a766;
@@ -89,19 +116,35 @@ unsafe extern "C" fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
     safe_locale(loc)
 }
 
+fn bionic_to_glibc_sigset(mask: u64) -> libc::sigset_t {
+    const {
+        assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+    }
+    let mut out: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        ptr::copy_nonoverlapping(mask.to_ne_bytes().as_ptr(), (&raw mut out).cast::<u8>(), 8);
+    }
+    out
+}
+
+fn glibc_to_bionic_sigset(set: &libc::sigset_t) -> u64 {
+    const {
+        assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+    }
+    let mut bytes = [0u8; 8];
+    unsafe {
+        ptr::copy_nonoverlapping(ptr::from_ref(set).cast::<u8>(), bytes.as_mut_ptr(), 8);
+    }
+    u64::from_ne_bytes(bytes)
+}
+
 unsafe extern "C" fn bionic_sigsetjmp_prepare(env: *mut u8, savemask: c_int) {
     unsafe {
         let flag = env.add(SIGMASK_FLAG_OFFSET);
         if savemask != 0 {
-            let mut mask = 0u64;
-            let rc = libc::syscall(
-                libc::SYS_rt_sigprocmask,
-                libc::SIG_SETMASK,
-                ptr::null::<u64>(),
-                &raw mut mask,
-                8usize,
-            );
-            if rc == 0 {
+            let mut g_old: libc::sigset_t = std::mem::zeroed();
+            if libc::pthread_sigmask(libc::SIG_SETMASK, ptr::null(), &raw mut g_old) == 0 {
+                let mask = glibc_to_bionic_sigset(&g_old);
                 ptr::copy_nonoverlapping(
                     mask.to_ne_bytes().as_ptr(),
                     env.add(SIGMASK_VAL_OFFSET),
@@ -189,14 +232,8 @@ unsafe extern "C" fn bionic_longjmp(env: *mut c_void, val: c_int) -> ! {
         if u64::from_ne_bytes(flag_bytes) == SIGMASK_SAVED_MAGIC {
             let mut mask_bytes = [0u8; 8];
             ptr::copy_nonoverlapping(base.add(SIGMASK_VAL_OFFSET), mask_bytes.as_mut_ptr(), 8);
-            let mask = u64::from_ne_bytes(mask_bytes);
-            libc::syscall(
-                libc::SYS_rt_sigprocmask,
-                libc::SIG_SETMASK,
-                &raw const mask,
-                ptr::null_mut::<u64>(),
-                8usize,
-            );
+            let g_set = bionic_to_glibc_sigset(u64::from_ne_bytes(mask_bytes));
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const g_set, ptr::null_mut());
         }
         _longjmp(env, val)
     }
@@ -302,12 +339,7 @@ unsafe extern "C" fn bionic_sigaction(
         } else {
             Some(unsafe { std::mem::transmute::<usize, extern "C" fn()>(a.sa_restorer) })
         };
-        unsafe { libc::sigemptyset(&raw mut g_act.sa_mask) };
-        for sig in 1..=64 {
-            if (a.sa_mask & (1u64 << (sig - 1))) != 0 {
-                unsafe { libc::sigaddset(&raw mut g_act.sa_mask, sig) };
-            }
-        }
+        g_act.sa_mask = bionic_to_glibc_sigset(a.sa_mask);
         &raw const g_act
     };
 
@@ -319,17 +351,11 @@ unsafe extern "C" fn bionic_sigaction(
 
     let rc = unsafe { libc::sigaction(signum, act_ptr, old_ptr) };
     if rc == 0 && !oldact.is_null() {
-        let mut mask = 0u64;
-        for sig in 1..=64 {
-            if unsafe { libc::sigismember(&raw const g_old.sa_mask, sig) } == 1 {
-                mask |= 1u64 << (sig - 1);
-            }
-        }
         unsafe {
             (*oldact).sa_flags = g_old.sa_flags;
             (*oldact).pad = 0;
             (*oldact).sa_handler = g_old.sa_sigaction;
-            (*oldact).sa_mask = mask;
+            (*oldact).sa_mask = glibc_to_bionic_sigset(&g_old.sa_mask);
             (*oldact).sa_restorer = g_old.sa_restorer.map_or(0, |f| f as usize);
         }
     }
@@ -358,6 +384,96 @@ unsafe fn swap_addrinfo_list(mut head: *mut RawAddrinfo) {
     }
 }
 
+const BIONIC_AI_PASSIVE: c_int = 0x0001;
+const BIONIC_AI_CANONNAME: c_int = 0x0002;
+const BIONIC_AI_NUMERICHOST: c_int = 0x0004;
+const BIONIC_AI_NUMERICSERV: c_int = 0x0008;
+const BIONIC_AI_ALL: c_int = 0x0100;
+const BIONIC_AI_V4MAPPED_CFG: c_int = 0x0200;
+const BIONIC_AI_ADDRCONFIG: c_int = 0x0400;
+const BIONIC_AI_V4MAPPED: c_int = 0x0800;
+const BIONIC_AI_KNOWN: c_int = BIONIC_AI_PASSIVE
+    | BIONIC_AI_CANONNAME
+    | BIONIC_AI_NUMERICHOST
+    | BIONIC_AI_NUMERICSERV
+    | BIONIC_AI_ALL
+    | BIONIC_AI_V4MAPPED_CFG
+    | BIONIC_AI_ADDRCONFIG
+    | BIONIC_AI_V4MAPPED;
+
+const BIONIC_EAI_ADDRFAMILY: c_int = 1;
+const BIONIC_EAI_AGAIN: c_int = 2;
+const BIONIC_EAI_BADFLAGS: c_int = 3;
+const BIONIC_EAI_FAIL: c_int = 4;
+const BIONIC_EAI_FAMILY: c_int = 5;
+const BIONIC_EAI_MEMORY: c_int = 6;
+const BIONIC_EAI_NODATA: c_int = 7;
+const BIONIC_EAI_NONAME: c_int = 8;
+const BIONIC_EAI_SERVICE: c_int = 9;
+const BIONIC_EAI_SOCKTYPE: c_int = 10;
+const BIONIC_EAI_SYSTEM: c_int = 11;
+const BIONIC_EAI_OVERFLOW: c_int = 14;
+const GLIBC_EAI_ADDRFAMILY: c_int = -9;
+
+fn bionic_ai_flags_to_glibc(flags: c_int) -> Result<c_int, c_int> {
+    if (flags & !BIONIC_AI_KNOWN) != 0 {
+        return Err(BIONIC_EAI_BADFLAGS);
+    }
+    let mut out = 0;
+    for (bionic, glibc) in [
+        (BIONIC_AI_PASSIVE, libc::AI_PASSIVE),
+        (BIONIC_AI_CANONNAME, libc::AI_CANONNAME),
+        (BIONIC_AI_NUMERICHOST, libc::AI_NUMERICHOST),
+        (BIONIC_AI_NUMERICSERV, libc::AI_NUMERICSERV),
+        (BIONIC_AI_ALL, libc::AI_ALL),
+        (BIONIC_AI_V4MAPPED_CFG, libc::AI_V4MAPPED),
+        (BIONIC_AI_ADDRCONFIG, libc::AI_ADDRCONFIG),
+        (BIONIC_AI_V4MAPPED, libc::AI_V4MAPPED),
+    ] {
+        if (flags & bionic) != 0 {
+            out |= glibc;
+        }
+    }
+    Ok(out)
+}
+
+fn glibc_eai_to_bionic(err: c_int) -> c_int {
+    match err {
+        0 => 0,
+        libc::EAI_BADFLAGS => BIONIC_EAI_BADFLAGS,
+        libc::EAI_NONAME => BIONIC_EAI_NONAME,
+        libc::EAI_AGAIN => BIONIC_EAI_AGAIN,
+        libc::EAI_NODATA => BIONIC_EAI_NODATA,
+        libc::EAI_FAMILY => BIONIC_EAI_FAMILY,
+        libc::EAI_SOCKTYPE => BIONIC_EAI_SOCKTYPE,
+        libc::EAI_SERVICE => BIONIC_EAI_SERVICE,
+        GLIBC_EAI_ADDRFAMILY => BIONIC_EAI_ADDRFAMILY,
+        libc::EAI_MEMORY => BIONIC_EAI_MEMORY,
+        libc::EAI_SYSTEM => BIONIC_EAI_SYSTEM,
+        libc::EAI_OVERFLOW => BIONIC_EAI_OVERFLOW,
+        _ => BIONIC_EAI_FAIL,
+    }
+}
+
+fn bionic_eai_to_glibc(err: c_int) -> c_int {
+    match err {
+        0 => 0,
+        BIONIC_EAI_ADDRFAMILY => GLIBC_EAI_ADDRFAMILY,
+        BIONIC_EAI_AGAIN => libc::EAI_AGAIN,
+        BIONIC_EAI_BADFLAGS => libc::EAI_BADFLAGS,
+        BIONIC_EAI_FAIL => libc::EAI_FAIL,
+        BIONIC_EAI_FAMILY => libc::EAI_FAMILY,
+        BIONIC_EAI_MEMORY => libc::EAI_MEMORY,
+        BIONIC_EAI_NODATA => libc::EAI_NODATA,
+        BIONIC_EAI_NONAME => libc::EAI_NONAME,
+        BIONIC_EAI_SERVICE => libc::EAI_SERVICE,
+        BIONIC_EAI_SOCKTYPE => libc::EAI_SOCKTYPE,
+        BIONIC_EAI_SYSTEM => libc::EAI_SYSTEM,
+        BIONIC_EAI_OVERFLOW => libc::EAI_OVERFLOW,
+        _ => c_int::MIN,
+    }
+}
+
 unsafe extern "C" fn bionic_getaddrinfo(
     node: *const c_char,
     service: *const c_char,
@@ -369,7 +485,10 @@ unsafe extern "C" fn bionic_getaddrinfo(
         ptr::null()
     } else {
         let h = unsafe { &*hints };
-        g_hints.ai_flags = h.ai_flags;
+        let Ok(flags) = bionic_ai_flags_to_glibc(h.ai_flags) else {
+            return BIONIC_EAI_BADFLAGS;
+        };
+        g_hints.ai_flags = flags;
         g_hints.ai_family = h.ai_family;
         g_hints.ai_socktype = h.ai_socktype;
         g_hints.ai_protocol = h.ai_protocol;
@@ -379,6 +498,109 @@ unsafe extern "C" fn bionic_getaddrinfo(
     let rc = unsafe { libc::getaddrinfo(node, service, hints_ptr, res.cast()) };
     if rc == 0 && !res.is_null() {
         unsafe { swap_addrinfo_list(*res) };
+    }
+    glibc_eai_to_bionic(rc)
+}
+
+unsafe extern "C" fn bionic_gai_strerror(err: c_int) -> *const c_char {
+    unsafe { libc::gai_strerror(bionic_eai_to_glibc(err)) }
+}
+
+unsafe extern "C" fn bionic_sigemptyset(set: *mut u64) -> c_int {
+    if set.is_null() {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        -1
+    } else {
+        unsafe { *set = 0 };
+        0
+    }
+}
+
+unsafe extern "C" fn bionic_sigfillset(set: *mut u64) -> c_int {
+    if set.is_null() {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        -1
+    } else {
+        unsafe { *set = !0u64 };
+        0
+    }
+}
+
+unsafe extern "C" fn bionic_sigisemptyset(set: *const u64) -> c_int {
+    if set.is_null() {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        -1
+    } else {
+        i32::from(unsafe { *set } == 0)
+    }
+}
+
+unsafe extern "C" fn bionic_sigaddset(set: *mut u64, sig: c_int) -> c_int {
+    if set.is_null() || !(1..=64).contains(&sig) {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        return -1;
+    }
+    unsafe { *set |= 1u64 << (sig - 1) };
+    0
+}
+
+unsafe extern "C" fn bionic_sigdelset(set: *mut u64, sig: c_int) -> c_int {
+    if set.is_null() || !(1..=64).contains(&sig) {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        return -1;
+    }
+    unsafe { *set &= !(1u64 << (sig - 1)) };
+    0
+}
+
+unsafe extern "C" fn bionic_sigismember(set: *const u64, sig: c_int) -> c_int {
+    if set.is_null() || !(1..=64).contains(&sig) {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+        return -1;
+    }
+    i32::from((unsafe { *set } & (1u64 << (sig - 1))) != 0)
+}
+
+unsafe extern "C" fn bionic_sigprocmask(how: c_int, set: *const u64, oldset: *mut u64) -> c_int {
+    let g_set = (!set.is_null()).then(|| bionic_to_glibc_sigset(unsafe { *set }));
+    let mut g_old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::sigprocmask(
+            how,
+            g_set.as_ref().map_or(ptr::null(), ptr::from_ref),
+            if oldset.is_null() {
+                ptr::null_mut()
+            } else {
+                &raw mut g_old
+            },
+        )
+    };
+    if rc == 0 && !oldset.is_null() {
+        unsafe { *oldset = glibc_to_bionic_sigset(&g_old) };
+    }
+    rc
+}
+
+unsafe extern "C" fn bionic_pthread_sigmask(
+    how: c_int,
+    set: *const u64,
+    oldset: *mut u64,
+) -> c_int {
+    let g_set = (!set.is_null()).then(|| bionic_to_glibc_sigset(unsafe { *set }));
+    let mut g_old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::pthread_sigmask(
+            how,
+            g_set.as_ref().map_or(ptr::null(), ptr::from_ref),
+            if oldset.is_null() {
+                ptr::null_mut()
+            } else {
+                &raw mut g_old
+            },
+        )
+    };
+    if rc == 0 && !oldset.is_null() {
+        unsafe { *oldset = glibc_to_bionic_sigset(&g_old) };
     }
     rc
 }
@@ -414,44 +636,27 @@ unsafe extern "C" fn bionic_system_property_get(name: *const c_char, value: *mut
     } else {
         unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
     };
-    let val = match prop {
-        "ro.build.version.sdk" => "35",
-        "ro.build.version.release" => "15",
-        "ro.product.model" => "Pixel 9a",
-        "ro.product.manufacturer" => "Google",
-        "ro.product.brand" => "google",
-        "ro.product.device" | "ro.product.name" | "ro.hardware" => "tegu",
-        "ro.product.cpu.abi" | "ro.product.cpu.abilist" | "ro.product.cpu.abilist64" => "arm64-v8a",
-        "ro.build.characteristics" => "default",
-        "persist.sys.locale" | "ro.product.locale" => "en-US",
-        _ => "",
+    let val: Cow<'_, str> = match prop {
+        "ro.build.version.sdk" => Cow::Borrowed("35"),
+        "ro.build.version.release" => Cow::Borrowed("15"),
+        "ro.product.model" => Cow::Borrowed("Pixel 9a"),
+        "ro.product.manufacturer" => Cow::Borrowed("Google"),
+        "ro.product.brand" => Cow::Borrowed("google"),
+        "ro.product.device" | "ro.product.name" | "ro.hardware" => Cow::Borrowed("tegu"),
+        "ro.product.cpu.abi" | "ro.product.cpu.abilist" | "ro.product.cpu.abilist64" => {
+            Cow::Owned(current_abi())
+        }
+        "ro.build.characteristics" => Cow::Borrowed("default"),
+        "persist.sys.locale" | "ro.product.locale" => Cow::Borrowed("en-US"),
+        _ => Cow::Borrowed(""),
     };
     let bytes = val.as_bytes();
+    let len = bytes.len().min(PROP_VALUE_MAX - 1);
     unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), bytes.len());
-        *value.add(bytes.len()) = 0;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), len);
+        *value.add(len) = 0;
     }
-    bytes.len() as c_int
-}
-
-unsafe extern "C" fn bionic_sysconf(name: c_int) -> c_long {
-    let sc = match name {
-        0x0000 => libc::_SC_ARG_MAX,
-        0x0005 => libc::_SC_CHILD_MAX,
-        0x0006 => libc::_SC_CLK_TCK,
-        0x000a => libc::_SC_NGROUPS_MAX,
-        0x000b => libc::_SC_OPEN_MAX,
-        0x0026 => libc::_SC_IOV_MAX,
-        0x0027 | 0x0028 => libc::_SC_PAGESIZE,
-        0x004c => return 131_072,
-        0x0060 => libc::_SC_NPROCESSORS_CONF,
-        0x0061 => libc::_SC_NPROCESSORS_ONLN,
-        0x0062 => libc::_SC_PHYS_PAGES,
-        0x0063 => libc::_SC_AVPHYS_PAGES,
-        0x006f => libc::_SC_HOST_NAME_MAX,
-        other => other,
-    };
-    unsafe { libc::sysconf(sc) }
+    len as c_int
 }
 
 #[repr(C)]
@@ -504,7 +709,7 @@ pub fn symbols() -> SymTable {
             unsafe { libc::fprintf(stderr, c"Abort message: %s\n".as_ptr(), m); }
         },
         "__system_property_get" => bionic_system_property_get,
-        "sysconf" => bionic_sysconf,
+        "sysconf" => super::sysconf::bionic_sysconf,
         fn "__fread_chk"(buf: *mut c_void, sz: usize, n: usize, s: *mut c_void, _chk: usize) -> usize { unsafe { libc::fread(buf, sz, n, unwrap_file(s)) } },
         fn "__fwrite_chk"(p: *const c_void, sz: usize, n: usize, s: *mut c_void, _chk: usize) -> usize { unsafe { libc::fwrite(p, sz, n, unwrap_file(s)) } },
         fn "__write_chk"(fd: c_int, buf: *const c_void, n: usize, _chk: usize) -> isize { unsafe { libc::write(fd, buf, n) } },
@@ -516,15 +721,39 @@ pub fn symbols() -> SymTable {
         fn "__FD_ISSET_chk"(fd: c_int, set: *mut libc::fd_set, _chk: usize) -> c_int { i32::from(unsafe { libc::FD_ISSET(fd, set) }) },
         fn "__FD_SET_chk"(fd: c_int, set: *mut libc::fd_set, _chk: usize) { unsafe { libc::FD_SET(fd, set) }; },
         fn "__sendto_chk"(fd: c_int, b: *const c_void, l: usize, _bl: usize, f: c_int, to: *const libc::sockaddr, tl: libc::socklen_t) -> isize { unsafe { libc::sendto(fd, b, l, f, to, tl) } },
-        fn "__gnu_strerror_r"(e: c_int, buf: *mut c_char, len: usize) -> *mut c_char { unsafe { libc::strerror_r(e, buf, len) }; buf },
-        // bionic LP64 uses 8-byte sigset_t (glibc uses 128-byte)
-        fn "sigemptyset"(set: *mut u64) -> c_int { if set.is_null() { -1 } else { unsafe { *set = 0 }; 0 } },
-        fn "sigfillset"(set: *mut u64) -> c_int { if set.is_null() { -1 } else { unsafe { *set = !0u64 }; 0 } },
-        fn "pthread_sigmask"(how: c_int, set: *const u64, oldset: *mut u64) -> c_int {
-            if unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, oldset, 8usize) } == 0 { 0 } else { unsafe { *libc::__errno_location() } }
+        fn "strerror_r"(e: c_int, buf: *mut c_char, len: usize) -> c_int {
+            if buf.is_null() {
+                return libc::EINVAL;
+            }
+            unsafe { libc::strerror_r(e, buf, len) }
         },
+        fn "__gnu_strerror_r"(e: c_int, buf: *mut c_char, len: usize) -> *mut c_char {
+            if !buf.is_null() && len > 0 {
+                unsafe { libc::strerror_r(e, buf, len) };
+            }
+            buf
+        },
+        // bionic LP64 uses 8-byte sigset_t / sigset64_t (glibc uses 128-byte)
+        "sigemptyset" => bionic_sigemptyset,
+        "sigemptyset64" => bionic_sigemptyset,
+        "sigfillset" => bionic_sigfillset,
+        "sigfillset64" => bionic_sigfillset,
+        "sigisemptyset" => bionic_sigisemptyset,
+        "sigisemptyset64" => bionic_sigisemptyset,
+        "sigaddset" => bionic_sigaddset,
+        "sigaddset64" => bionic_sigaddset,
+        "sigdelset" => bionic_sigdelset,
+        "sigdelset64" => bionic_sigdelset,
+        "sigismember" => bionic_sigismember,
+        "sigismember64" => bionic_sigismember,
+        "sigprocmask" => bionic_sigprocmask,
+        "sigprocmask64" => bionic_sigprocmask,
+        "pthread_sigmask" => bionic_pthread_sigmask,
+        "pthread_sigmask64" => bionic_pthread_sigmask,
         "sigaction" => bionic_sigaction,
+        "sigaction64" => bionic_sigaction,
         "getaddrinfo" => bionic_getaddrinfo,
+        "gai_strerror" => bionic_gai_strerror,
         fn "freeaddrinfo"(res: *mut RawAddrinfo) { if !res.is_null() { unsafe { swap_addrinfo_list(res); libc::freeaddrinfo(res.cast()); } } },
         // misc ABI / locale guards
         "setjmp" => bionic_setjmp,
@@ -871,5 +1100,139 @@ mod tests {
         let good = unsafe { newloc(libc::LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut()) };
         assert!(!good.is_null());
         unsafe { freeloc(good) };
+    }
+
+    #[test]
+    fn getaddrinfo_translates_bionic_flags_and_eai_codes() {
+        assert_eq!(
+            bionic_ai_flags_to_glibc(BIONIC_AI_ADDRCONFIG | BIONIC_AI_NUMERICSERV),
+            Ok(libc::AI_ADDRCONFIG | libc::AI_NUMERICSERV)
+        );
+        assert_eq!(bionic_ai_flags_to_glibc(1 << 20), Err(BIONIC_EAI_BADFLAGS));
+        assert_eq!(glibc_eai_to_bionic(libc::EAI_NONAME), BIONIC_EAI_NONAME);
+        assert_eq!(glibc_eai_to_bionic(libc::EAI_AGAIN), BIONIC_EAI_AGAIN);
+
+        let mut hints: RawAddrinfo = unsafe { std::mem::zeroed() };
+        hints.ai_flags = BIONIC_AI_NUMERICHOST | BIONIC_AI_NUMERICSERV;
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut res: *mut RawAddrinfo = ptr::null_mut();
+        let rc = unsafe {
+            bionic_getaddrinfo(
+                c"127.0.0.1".as_ptr(),
+                c"80".as_ptr(),
+                &raw const hints,
+                &raw mut res,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(!res.is_null());
+        unsafe {
+            // bionic layout puts ai_addr in ptr2
+            assert!(!(*res).ptr2.is_null());
+            let free: unsafe extern "C" fn(*mut RawAddrinfo) =
+                std::mem::transmute(find_sym("freeaddrinfo"));
+            free(res);
+        }
+
+        hints.ai_flags = 1 << 20;
+        let rc = unsafe {
+            bionic_getaddrinfo(
+                c"127.0.0.1".as_ptr(),
+                c"80".as_ptr(),
+                &raw const hints,
+                &raw mut res,
+            )
+        };
+        assert_eq!(rc, BIONIC_EAI_BADFLAGS);
+
+        let msg = unsafe { CStr::from_ptr(bionic_gai_strerror(BIONIC_EAI_BADFLAGS)) };
+        assert!(!msg.to_bytes().is_empty());
+    }
+
+    #[test]
+    fn strerror_r_uses_xsi_abi() {
+        let strerror_r_fn: unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int =
+            unsafe { std::mem::transmute(find_sym("strerror_r")) };
+        let mut buf = [0 as c_char; 64];
+        assert_eq!(
+            unsafe { strerror_r_fn(libc::EINVAL, buf.as_mut_ptr(), buf.len()) },
+            0
+        );
+        assert!(
+            !unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_bytes()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sigset_and_64_shims_operate_on_8_byte_sets() {
+        let mut set = 0u64;
+        assert_eq!(unsafe { bionic_sigemptyset(&raw mut set) }, 0);
+        assert_eq!(unsafe { bionic_sigisemptyset(&raw const set) }, 1);
+        assert_eq!(unsafe { bionic_sigaddset(&raw mut set, libc::SIGUSR1) }, 0);
+        assert_eq!(unsafe { bionic_sigisemptyset(&raw const set) }, 0);
+        assert_eq!(
+            unsafe { bionic_sigismember(&raw const set, libc::SIGUSR1) },
+            1
+        );
+        assert_eq!(unsafe { bionic_sigdelset(&raw mut set, libc::SIGUSR1) }, 0);
+        assert_eq!(unsafe { bionic_sigisemptyset(&raw const set) }, 1);
+        assert_eq!(unsafe { bionic_sigaddset(&raw mut set, 65) }, -1);
+        assert!(!find_sym("sigisemptyset64").is_null());
+        assert!(!find_sym("sigprocmask64").is_null());
+        assert!(!find_sym("pthread_sigmask64").is_null());
+    }
+
+    #[test]
+    fn sigprocmask_and_pthread_sigmask_keep_glibc_internal_signals_unblocked() {
+        std::thread::spawn(|| {
+            let mut full = 0u64;
+            let mut prev = 0u64;
+            let glibc_internal = (1u64 << 31) | (1u64 << 32); // signals 32 (SIGCANCEL) and 33 (SIGSETXID)
+            let usr2_bit = 1u64 << (libc::SIGUSR2 - 1);
+
+            assert_eq!(unsafe { bionic_sigfillset(&raw mut full) }, 0);
+            assert_eq!(
+                unsafe { bionic_sigprocmask(libc::SIG_SETMASK, &raw const full, &raw mut prev) },
+                0
+            );
+            let mask = get_sigmask();
+            assert_eq!(mask & glibc_internal, 0);
+            assert_ne!(mask & usr2_bit, 0);
+            assert_eq!(
+                unsafe { bionic_sigprocmask(libc::SIG_SETMASK, &raw const prev, ptr::null_mut()) },
+                0
+            );
+
+            assert_eq!(
+                unsafe {
+                    bionic_pthread_sigmask(libc::SIG_SETMASK, &raw const full, &raw mut prev)
+                },
+                0
+            );
+            let mask = get_sigmask();
+            assert_eq!(mask & glibc_internal, 0);
+            assert_ne!(mask & usr2_bit, 0);
+            assert_eq!(
+                unsafe {
+                    bionic_pthread_sigmask(libc::SIG_SETMASK, &raw const prev, ptr::null_mut())
+                },
+                0
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn system_property_get_reflects_configured_abi() {
+        set_abi("x86_64".to_string());
+        let mut buf = [0 as c_char; PROP_VALUE_MAX];
+        let len =
+            unsafe { bionic_system_property_get(c"ro.product.cpu.abi".as_ptr(), buf.as_mut_ptr()) };
+        assert_eq!(len, 6);
+        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }, c"x86_64");
     }
 }

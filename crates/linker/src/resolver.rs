@@ -33,6 +33,7 @@ pub struct SymbolResolver {
     vl_libz: VirtualLibrary,
     vl_libegl: VirtualLibrary,
     vl_libgles: VirtualLibrary,
+    vl_libgles3: VirtualLibrary,
     _static_vlibs: Vec<VirtualLibrary>,
 
     resolved_symbols: Mutex<HashSet<String>>,
@@ -50,7 +51,7 @@ impl SymbolResolver {
         let h_libm = open_host_lib(&["libm.so.6", "libm.so"]);
         let h_libz = open_host_lib(&["libz.so.1", "libz.so"]);
         let h_libegl = open_host_lib(&["libEGL.so.1", "libEGL.so"]);
-        let h_libgles = open_host_lib(&["libGLESv2.so.2", "libGLESv2.so"]);
+        let h_libgles = open_host_lib(&["libGLESv2.so.2", "libGLESv2.so", "libGLESv3.so"]);
 
         let record = |set: &mut HashSet<String>, syms: &SymTable| {
             set.extend(syms.iter().map(|(name, _)| (*name).to_string()));
@@ -67,6 +68,7 @@ impl SymbolResolver {
         let vl_libm = unsafe { linker.load_virtual_library::<&str>("libm.so", [])? };
         let vl_libz = unsafe { linker.load_virtual_library::<&str>("libz.so", [])? };
         let vl_libgles = unsafe { linker.load_virtual_library::<&str>("libGLESv2.so", [])? };
+        let vl_libgles3 = unsafe { linker.load_virtual_library::<&str>("libGLESv3.so", [])? };
 
         let mut static_vlibs = Vec::new();
         for (soname, table) in shims::static_libraries() {
@@ -85,6 +87,7 @@ impl SymbolResolver {
             vl_libz,
             vl_libegl,
             vl_libgles,
+            vl_libgles3,
             _static_vlibs: static_vlibs,
             resolved_symbols: Mutex::new(resolved),
         })
@@ -92,7 +95,7 @@ impl SymbolResolver {
 
     /// resolve undefined ELF symbols against host shared libraries and populate virtual libs;
     /// returns any symbols that remained unresolved
-    pub fn resolve_symbols(&self, symbols: &HashSet<String>) -> Vec<String> {
+    pub fn resolve_symbols(&self, symbols: &HashSet<String>) -> Result<Vec<String>, melon::Error> {
         let mut resolved = self.resolved_symbols.lock().unwrap();
         let (mut new_libc, mut new_libm, mut new_libz, mut new_libegl, mut new_libgles) = (
             HashMap::new(),
@@ -101,6 +104,7 @@ impl SymbolResolver {
             HashMap::new(),
             HashMap::new(),
         );
+        let mut newly_resolved = Vec::new();
         let mut unresolved = Vec::new();
 
         for sym in symbols {
@@ -135,9 +139,15 @@ impl SymbolResolver {
                 unresolved.push(sym.clone());
                 continue;
             }
-            resolved.insert(sym.clone());
+            newly_resolved.push(sym.clone());
         }
 
+        if !new_libgles.is_empty() {
+            unsafe {
+                self.vl_libgles3
+                    .relocate(new_libgles.iter().map(|(k, &v)| (k.as_str(), v)))?;
+            }
+        }
         for (vl, map) in [
             (&self.vl_libc, new_libc),
             (&self.vl_libm, new_libm),
@@ -146,26 +156,27 @@ impl SymbolResolver {
             (&self.vl_libgles, new_libgles),
         ] {
             if !map.is_empty() {
-                let _ = unsafe { vl.relocate(map) };
+                unsafe { vl.relocate(map)? };
             }
         }
+        resolved.extend(newly_resolved);
 
         unresolved.sort();
-        unresolved
+        Ok(unresolved)
     }
 
-    pub fn scan_and_resolve_file(&self, path: &Path) -> Vec<String> {
+    pub fn scan_and_resolve_file(&self, path: &Path) -> Result<Vec<String>, melon::Error> {
         let und_syms = elf::get_undefined_symbols(path);
         if und_syms.is_empty() {
-            Vec::new()
+            Ok(Vec::new())
         } else {
             self.resolve_symbols(&und_syms)
         }
     }
 
-    pub fn scan_and_resolve_dir(&self, dir: &Path) -> Vec<String> {
+    pub fn scan_and_resolve_dir(&self, dir: &Path) -> Result<Vec<String>, melon::Error> {
         let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
         let mut all_und = HashSet::new();
@@ -177,7 +188,7 @@ impl SymbolResolver {
         }
 
         if all_und.is_empty() {
-            Vec::new()
+            Ok(Vec::new())
         } else {
             self.resolve_symbols(&all_und)
         }
@@ -232,5 +243,20 @@ mod tests {
     fn dlsym_default_resolves_when_null_handle_does_not() {
         assert!(dlsym_from(std::ptr::null_mut(), c"malloc").is_none());
         assert!(dlsym_default(c"malloc").is_some());
+    }
+
+    #[test]
+    fn resolver_registers_libglesv3_and_relocates_ok() {
+        let linker = Linker::init();
+        let resolver = SymbolResolver::new(linker).expect("SymbolResolver init");
+        assert!(
+            unsafe { linker.open(Path::new("libGLESv3.so"), melon::OpenFlags::NOLOAD) }.is_ok()
+        );
+        let syms = HashSet::from([
+            "malloc".to_string(),
+            "definitely_missing_cork_sym".to_string(),
+        ]);
+        let unresolved = resolver.resolve_symbols(&syms).expect("resolve_symbols");
+        assert_eq!(unresolved, vec!["definitely_missing_cork_sym".to_string()]);
     }
 }

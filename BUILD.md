@@ -40,23 +40,24 @@ nix build 'git+https://github.com/tachy0nnn/cork?submodules=1'
 
 - [Rust](https://rustup.rs/)
 - GTK4 development libraries
+- CMake, a C/C++ compiler, pkg-config, and OpenSSL development libraries
 
 #### Debian / Ubuntu
 
 ```bash
-sudo apt install -y build-essential libgtk-4-dev pkg-config
+sudo apt install -y build-essential cmake libgtk-4-dev libssl-dev pkg-config
 ```
 
 #### Arch Linux
 
 ```bash
-sudo pacman -S git base-devel gtk4 pkgconf
+sudo pacman -S git base-devel cmake gtk4 openssl pkgconf
 ```
 
 #### Fedora / RHEL
 
 ```bash
-sudo dnf install git gcc gtk4-devel pkg-config
+sudo dnf install git gcc gcc-c++ cmake gtk4-devel openssl-devel pkg-config
 ```
 
 ### Build

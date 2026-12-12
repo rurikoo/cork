@@ -29,6 +29,7 @@ pub fn boot_roblox(
     );
 
     loader.set_assets_dir(cfg.assets_dir.clone());
+    loader.set_abi(cfg.abi.clone());
 
     let handles = setup_roblox_jni(loader.vm().vm(), cfg)
         .map_err(|e| anyhow!("failed to register Roblox pseudo-JNI classes: {e}"))?;

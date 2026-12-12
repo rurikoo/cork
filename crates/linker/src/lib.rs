@@ -42,6 +42,11 @@ impl AndroidLoader {
         shims::set_assets_dir(dir);
     }
 
+    /// configure the active Android ABI reported via system properties
+    pub fn set_abi(&self, abi: String) {
+        shims::set_abi(abi);
+    }
+
     /// set search directories for android bionic library resolution
     pub fn set_search_path(&self, path: &Path) -> Result<Vec<String>, String> {
         self.linker
@@ -51,7 +56,11 @@ impl AndroidLoader {
         let mut unresolved = Vec::new();
         for dir in std::env::split_paths(path.as_os_str()) {
             if !dir.as_os_str().is_empty() {
-                unresolved.extend(self.resolver.scan_and_resolve_dir(&dir));
+                unresolved.extend(
+                    self.resolver
+                        .scan_and_resolve_dir(&dir)
+                        .map_err(|e| format!("melon symbol relocation failed: {e}"))?,
+                );
             }
         }
         unresolved.sort();
@@ -62,7 +71,10 @@ impl AndroidLoader {
     /// open an android native library (.so) with melon and keep it loaded
     /// returns the index of the loaded library and any symbols unresolved before `dlopen`
     pub fn open_library(&self, path: &Path) -> Result<(usize, Vec<String>), String> {
-        let unresolved = self.resolver.scan_and_resolve_file(path);
+        let unresolved = self
+            .resolver
+            .scan_and_resolve_file(path)
+            .map_err(|e| format!("melon symbol relocation failed: {e}"))?;
         let lib = unsafe { self.linker.open(path, OpenFlags::NOW | OpenFlags::GLOBAL) }
             .map_err(|e| format!("melon failed to load {}: {e}", path.display()))?;
 
@@ -111,7 +123,10 @@ impl AndroidLoader {
 
     /// load an android native library (.so) and invoke its `JNI_OnLoad`
     pub fn load_library(&self, path: &Path) -> Result<i32, String> {
-        let _ = self.resolver.scan_and_resolve_file(path);
+        let _ = self
+            .resolver
+            .scan_and_resolve_file(path)
+            .map_err(|e| format!("melon symbol relocation failed: {e}"))?;
         let lib = unsafe { self.linker.open(path, OpenFlags::NOW | OpenFlags::GLOBAL) }
             .map_err(|e| format!("melon failed to load {}: {e}", path.display()))?;
         let onload = unsafe { lib.symbol("JNI_OnLoad").ok() };

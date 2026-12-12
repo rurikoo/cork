@@ -157,6 +157,7 @@ mod tests {
             base_url: "https://www.roblox.com/".to_string(),
             roblox_version: "2.749.1427".to_string(),
             package_name: "com.roblox.client".to_string(),
+            abi: "x86_64".to_string(),
             width: 1280,
             height: 720,
         };
@@ -165,6 +166,17 @@ mod tests {
         let ver = env.find_class("android/os/Build$VERSION").unwrap();
         let sdk = ver.static_field("SDK_INT", "I").unwrap().get(None).unwrap();
         assert!(matches!(sdk, usagi::Output::Int(35)));
+
+        let build_cls = env.find_class("android/os/Build").unwrap();
+        let usagi::Output::String(Some(cpu_abi)) = build_cls
+            .static_field("CPU_ABI", "Ljava/lang/String;")
+            .unwrap()
+            .get(None)
+            .unwrap()
+        else {
+            panic!("expected CPU_ABI string");
+        };
+        assert_eq!(cpu_abi.to_string_lossy().unwrap(), "x86_64");
 
         let act = handles.activity.as_object(&env).unwrap();
         let ctx_cls = env.find_class("android/content/Context").unwrap();
