@@ -74,6 +74,7 @@ mod pthread;
 mod stubs;
 
 pub use android::{poll_thread_looper, prepare_thread_looper, set_assets_dir};
+pub use bionic::set_abi;
 pub use egl::egl_swap_count;
 
 #[must_use]
