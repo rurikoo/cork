@@ -362,7 +362,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         Ok(Value::String(env.new_string("Google")?))
     })?;
     dsp_cls.register_field_getter("osVersion", "Ljava/lang/String;", |env, _| {
-        Ok(Value::String(env.new_string("15")?))
+        Ok(Value::String(env.new_string("35")?))
     })?;
     dsp_cls.register_field_getter("socModel", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("Tensor G4")?))
@@ -421,7 +421,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         Ok(Value::String(env.new_string("WIFI")?))
     })?;
     dp_cls.register_field_getter("osVersion", "Ljava/lang/String;", |env, _| {
-        Ok(Value::String(env.new_string("15")?))
+        Ok(Value::String(env.new_string("35")?))
     })?;
     dp_cls.register_field_getter("socModel", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("Tensor G4")?))

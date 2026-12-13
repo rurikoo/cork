@@ -241,6 +241,28 @@ mod tests {
             ua.to_string_lossy().unwrap(),
             "Roblox/AndroidApp/2.749.1427 (Android 15)"
         );
+
+        for (class_name, obj) in [
+            (
+                "com/roblox/engine/jni/model/DeviceParams",
+                handles.device_params.as_object(&env).unwrap(),
+            ),
+            (
+                "com/roblox/engine/jni/model/DeviceStaticParams",
+                handles.device_static_params.as_object(&env).unwrap(),
+            ),
+        ] {
+            let cls = env.find_class(class_name).unwrap();
+            let usagi::Output::String(Some(os_ver)) = cls
+                .field("osVersion", "Ljava/lang/String;")
+                .unwrap()
+                .get(Some(&obj))
+                .unwrap()
+            else {
+                panic!("expected {class_name}.osVersion string");
+            };
+            assert_eq!(os_ver.to_string_lossy().unwrap(), "35");
+        }
     }
 
     #[test]
