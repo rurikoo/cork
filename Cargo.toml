@@ -29,6 +29,13 @@ zip = "9.0.0"
 crc32fast = "1.5.2"
 libc = "0.2.190"
 jni-sys = "0.4.1"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = [
+  "client",
+  "staging",
+  "unstable",
+] }
 melon = { git = "https://github.com/rurikoo/melon" }
 miko = { git = "https://github.com/rurikoo/miko" }
 usagi = { git = "https://github.com/rurikoo/usagi" }

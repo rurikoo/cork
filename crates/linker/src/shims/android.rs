@@ -10,10 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::SymTable;
-
-pub(crate) const FAKE_NATIVE_WINDOW_ADDR: usize = 0x1003;
-pub(crate) const FAKE_WINDOW_WIDTH: i32 = 1280;
-pub(crate) const FAKE_WINDOW_HEIGHT: i32 = 720;
+use crate::window;
 
 static ASSETS_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 
@@ -225,14 +222,16 @@ const ALOOPER_POLL_CALLBACK: c_int = -2;
 const ALOOPER_POLL_TIMEOUT: c_int = -3;
 const ALOOPER_POLL_ERROR: c_int = -4;
 
+pub const ALOOPER_EVENT_INPUT: c_int = 1;
+
 const EPOLL_ALOOPER_MAP: &[(i32, c_int)] = &[
-    (libc::EPOLLIN, 1),
+    (libc::EPOLLIN, ALOOPER_EVENT_INPUT),
     (libc::EPOLLOUT, 2),
     (libc::EPOLLERR, 4),
     (libc::EPOLLHUP, 8),
 ];
 
-type LooperCallback = Option<unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int>;
+pub type LooperCallback = Option<unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int>;
 
 const WAKE_TOKEN: u64 = 0;
 
@@ -355,6 +354,33 @@ pub fn poll_thread_looper(timeout_ms: c_int) -> c_int {
             ptr::null_mut(),
             ptr::null_mut(),
         )
+    }
+}
+
+/// register an fd on the current thread's `ALooper`
+pub unsafe fn add_thread_looper_fd(
+    fd: c_int,
+    ident: c_int,
+    events: c_int,
+    callback: LooperCallback,
+    data: *mut c_void,
+) -> Result<(), &'static str> {
+    let looper = unsafe { alooper_for_thread() };
+    if looper.is_null() {
+        return Err("no ALooper prepared on current thread");
+    }
+    if unsafe { alooper_add_fd(looper, fd, ident, events, callback, data) } == 1 {
+        Ok(())
+    } else {
+        Err("ALooper_addFd failed")
+    }
+}
+
+/// remove an fd from the current thread's `ALooper`
+pub fn remove_thread_looper_fd(fd: c_int) {
+    let looper = unsafe { alooper_for_thread() };
+    if !looper.is_null() {
+        unsafe { alooper_remove_fd(looper, fd) };
     }
 }
 
@@ -660,10 +686,11 @@ pub fn libandroid() -> SymTable {
 
         fn "AConfiguration_new"() -> *mut c_void { ptr::without_provenance_mut(0x1002) },
         fn "AConfiguration_getCountry"(_cfg: *mut c_void, out: *mut c_char) { unsafe { write_two_chars(out, b'U', b'S') }; },
+        fn "AConfiguration_getDensity"(_cfg: *mut c_void) -> i32 { window::active_metrics().snapshot().density_dpi() },
         fn "AConfiguration_getLanguage"(_cfg: *mut c_void, out: *mut c_char) { unsafe { write_two_chars(out, b'e', b'n') }; },
         fn "AConfiguration_getNavHidden"(_cfg: *mut c_void) -> i32 { 1 },
-        fn "AConfiguration_getScreenHeightDp"(_cfg: *mut c_void) -> i32 { FAKE_WINDOW_HEIGHT / 2 },
-        fn "AConfiguration_getScreenWidthDp"(_cfg: *mut c_void) -> i32 { FAKE_WINDOW_WIDTH / 2 },
+        fn "AConfiguration_getScreenHeightDp"(_cfg: *mut c_void) -> i32 { window::active_metrics().snapshot().screen_height_dp() },
+        fn "AConfiguration_getScreenWidthDp"(_cfg: *mut c_void) -> i32 { window::active_metrics().snapshot().screen_width_dp() },
         fn "AConfiguration_getScreenSize"(_cfg: *mut c_void) -> i32 { 2 },
 
         "ALooper_forThread" => alooper_for_thread,
@@ -676,9 +703,11 @@ pub fn libandroid() -> SymTable {
         "ALooper_addFd" => alooper_add_fd,
         "ALooper_removeFd" => alooper_remove_fd,
 
-        fn "ANativeWindow_fromSurface"(_env: *mut c_void, _surf: *mut c_void) -> *mut c_void { ptr::without_provenance_mut(FAKE_NATIVE_WINDOW_ADDR) },
-        fn "ANativeWindow_getWidth"(_w: *mut c_void) -> i32 { FAKE_WINDOW_WIDTH },
-        fn "ANativeWindow_getHeight"(_w: *mut c_void) -> i32 { FAKE_WINDOW_HEIGHT },
+        fn "ANativeWindow_fromSurface"(_env: *mut c_void, _surf: *mut c_void) -> *mut c_void { window::native_window_ptr() },
+        fn "ANativeWindow_acquire"(w: *mut c_void) { window::acquire_native_window(w); },
+        fn "ANativeWindow_release"(w: *mut c_void) { window::release_native_window(w); },
+        fn "ANativeWindow_getWidth"(w: *mut c_void) -> i32 { window::native_window_dimensions(w).0 },
+        fn "ANativeWindow_getHeight"(w: *mut c_void) -> i32 { window::native_window_dimensions(w).1 },
         fn "ANativeWindow_getFormat"(_w: *mut c_void) -> i32 { 1 },
 
         stub neg1 => [
@@ -686,7 +715,6 @@ pub fn libandroid() -> SymTable {
         ],
         stub zero => [
             "AConfiguration_delete", "AConfiguration_fromAssetManager",
-            "ANativeWindow_acquire", "ANativeWindow_release",
             "ANativeWindow_setBuffersGeometry", "ANativeWindow_unlockAndPost",
             "AHardwareBuffer_acquire", "AHardwareBuffer_release",
         ],
@@ -912,5 +940,93 @@ mod tests {
             unsafe { lock_fn(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) },
             -1
         );
+    }
+
+    #[test]
+    fn native_window_and_aconfiguration_track_live_metrics() {
+        let _guard = window::test_lock();
+        let metrics = Arc::new(jni::WindowMetrics::new(1280, 720, 2.0));
+        let _nw = window::register_headless_window(Arc::clone(&metrics));
+
+        let syms: HashMap<&str, *mut c_void> = libandroid().into_iter().collect();
+        let from_surface: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(syms["ANativeWindow_fromSurface"]) };
+        let acquire: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(syms["ANativeWindow_acquire"]) };
+        let release: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(syms["ANativeWindow_release"]) };
+        let get_w: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(syms["ANativeWindow_getWidth"]) };
+        let get_h: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(syms["ANativeWindow_getHeight"]) };
+        let cfg_w_dp: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(syms["AConfiguration_getScreenWidthDp"]) };
+        let cfg_h_dp: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(syms["AConfiguration_getScreenHeightDp"]) };
+        let cfg_density: unsafe extern "C" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(syms["AConfiguration_getDensity"]) };
+
+        let win = unsafe { from_surface(ptr::null_mut(), ptr::null_mut()) };
+        assert!(!win.is_null());
+        unsafe { acquire(win) };
+        assert_eq!(unsafe { get_w(win) }, 1280);
+        assert_eq!(unsafe { get_h(win) }, 720);
+        assert_eq!(unsafe { cfg_w_dp(ptr::null_mut()) }, 640);
+        assert_eq!(unsafe { cfg_h_dp(ptr::null_mut()) }, 360);
+        assert_eq!(unsafe { cfg_density(ptr::null_mut()) }, 320);
+
+        assert!(metrics.update(1920, 1080, 1.5));
+        assert_eq!(unsafe { get_w(win) }, 1920);
+        assert_eq!(unsafe { get_h(win) }, 1080);
+        assert_eq!(unsafe { cfg_w_dp(ptr::null_mut()) }, 1280);
+        assert_eq!(unsafe { cfg_h_dp(ptr::null_mut()) }, 720);
+        assert_eq!(unsafe { cfg_density(ptr::null_mut()) }, 240);
+
+        unsafe {
+            release(win);
+            release(win);
+        }
+    }
+
+    #[test]
+    fn thread_looper_fd_helpers_attach_wake_and_remove() {
+        unsafe extern "C" fn mark_cb(fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
+            let mut b = 0u8;
+            unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+            unsafe { &*data.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+
+        std::thread::spawn(|| {
+            prepare_thread_looper().unwrap();
+            let (r, w) = make_pipe();
+            let hits = AtomicUsize::new(0);
+            unsafe {
+                add_thread_looper_fd(
+                    r,
+                    42,
+                    ALOOPER_EVENT_INPUT,
+                    Some(mark_cb),
+                    (&raw const hits).cast_mut().cast(),
+                )
+            }
+            .unwrap();
+            let b = 1u8;
+            assert_eq!(unsafe { libc::write(w, (&raw const b).cast(), 1) }, 1);
+            assert_eq!(poll_thread_looper(50), ALOOPER_POLL_CALLBACK);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            remove_thread_looper_fd(r);
+            assert_eq!(unsafe { libc::write(w, (&raw const b).cast(), 1) }, 1);
+            assert_eq!(poll_thread_looper(10), ALOOPER_POLL_TIMEOUT);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            unsafe {
+                libc::close(r);
+                libc::close(w);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
