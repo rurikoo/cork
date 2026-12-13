@@ -248,13 +248,35 @@ fn ensure_roblox_apks(config_dir: &Path, abi: &str) -> Result<Vec<PathBuf>> {
     {
         let profile = download_profile_for_abi(abi)?;
         println!("downloading APK from google play (profile `{profile}` for `{abi}`)");
+        let props_file = config_dir.join("device.properties");
+        let props_text = fs::read_to_string(&props_file).ok();
+        let (section, arch_override) = if props_text
+            .as_deref()
+            .is_some_and(|t| t.lines().any(|l| l.trim() == "[px_9a]"))
+        {
+            let arch = match abi {
+                "x86_64" => Some(runtime::miko::Arch::X86_64),
+                "arm64-v8a" => Some(runtime::miko::Arch::Arm64V8a),
+                _ => None,
+            };
+            (Some("px_9a"), arch)
+        } else if props_text
+            .as_deref()
+            .is_some_and(|t| t.lines().any(|l| l.trim() == format!("[{profile}]")))
+        {
+            (Some(profile), None)
+        } else {
+            (None, None)
+        };
+        let source = match section {
+            Some(sec) => runtime::miko::DeviceSource::File {
+                path: &props_file,
+                section: sec,
+            },
+            None => runtime::miko::DeviceSource::Builtin(profile),
+        };
         stage_and_replace_apks(config_dir, &pkg_dir, abi, |stage_root| {
-            runtime::miko::download_apk(
-                ROBLOX_PKG,
-                runtime::miko::DeviceSource::Builtin(profile),
-                None,
-                stage_root,
-            )
+            runtime::miko::download_apk(ROBLOX_PKG, source, arch_override, stage_root)
         })?;
         apks = find_apks(&pkg_dir);
     }

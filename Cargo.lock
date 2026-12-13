@@ -2068,6 +2068,7 @@ dependencies = [
  "crc32fast",
  "directories",
  "miko",
+ "reqwest",
  "zip",
 ]
 
