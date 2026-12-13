@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use jni::WindowMetrics;
 use jni::roblox::RobloxConfig;
+use jni::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, WindowMetrics};
+use linker::window::WaylandWindow;
 use shell::{boot, cli};
 
 const APP_ID: &str = "owo.cork.shell";
@@ -44,18 +45,12 @@ fn run() -> Result<ExitCode> {
     }
 
     let debug = matches.get_flag("debug");
-    #[cfg(not(feature = "gui"))]
-    anyhow::ensure!(
-        !matches.get_flag("gui"),
-        "--gui requires building cork with the `gui` feature enabled"
-    );
-    let headless =
-        matches.get_flag("headless") || !matches.get_flag("gui") || !cfg!(feature = "gui");
+    let headless = matches.get_flag("headless");
     let abi = matches
         .get_one::<String>("abi")
         .map_or_else(|| default_abi().to_string(), Clone::clone);
     let dump_jni = matches.get_one::<PathBuf>("dump-jni").map(PathBuf::as_path);
-    let run_secs = matches.get_one::<u64>("run-secs").copied().unwrap_or(5);
+    let run_secs = matches.get_one::<u64>("run-secs").copied();
 
     let config_path = match matches.get_one::<PathBuf>("data-dir") {
         Some(dir) => {
@@ -85,6 +80,7 @@ fn run() -> Result<ExitCode> {
 
     let loader = linker::AndroidLoader::new()
         .map_err(|err| anyhow::anyhow!("failed to initialize melon/usagi loader: {err}"))?;
+    loader.set_headless_surface(headless);
 
     let shims_dir =
         runtime::setup_system_shims(&config_path).unwrap_or_else(|_| config_path.join("shims"));
@@ -113,6 +109,19 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|p| p.file_name() == Some(OsStr::new("libroblox.so")))
     {
+        let (mut wl_window, metrics) = if headless {
+            let metrics = Arc::new(WindowMetrics::headless_default());
+            loader.register_headless_window(Arc::clone(&metrics));
+            (None, metrics)
+        } else {
+            let mut window =
+                WaylandWindow::open(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, "cork")
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+            window.activate();
+            let metrics = window.metrics();
+            (Some(window), metrics)
+        };
+
         let roblox_cfg = RobloxConfig {
             files_dir,
             cache_dir,
@@ -122,9 +131,18 @@ fn run() -> Result<ExitCode> {
             roblox_version: "2.749.1427".to_string(),
             package_name: ROBLOX_PKG.to_string(),
             abi: abi.clone(),
-            metrics: Arc::new(WindowMetrics::headless_default()),
+            metrics,
         };
-        boot::boot_roblox(&loader, roblox_so, &roblox_cfg, run_secs, dump_jni, debug)?;
+        boot::boot_roblox(
+            &loader,
+            roblox_so,
+            &roblox_cfg,
+            wl_window.as_mut(),
+            run_secs,
+            dump_jni,
+            debug,
+        )?;
+        drop(wl_window);
     } else {
         anyhow::bail!(
             "libroblox.so not found in extracted ABI `{abi}` libraries ({})",
@@ -132,35 +150,8 @@ fn run() -> Result<ExitCode> {
         );
     }
 
-    if headless {
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        std::process::exit(0);
-    }
-
-    #[cfg(feature = "gui")]
-    {
-        use gtk4::Application;
-        use gtk4::prelude::*;
-
-        if debug {
-            println!("[dbg] launching gtk4 window...");
-        }
-        let app = Application::builder().application_id(APP_ID).build();
-        app.connect_activate(shell::build_ui);
-        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(16), || {
-            linker::shims::poll_thread_looper(0);
-            gtk4::glib::ControlFlow::Continue
-        });
-        let status = app.run_with_args::<&str>(&[]);
-        Ok(if status == gtk4::glib::ExitCode::SUCCESS {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        })
-    }
-
-    #[cfg(not(feature = "gui"))]
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
     Ok(ExitCode::SUCCESS)
 }
 
