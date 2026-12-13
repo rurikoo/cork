@@ -423,6 +423,7 @@ fn run_startup_sequence(
             jint,
             jint,
         ) = unsafe { cast_fn(on_changed_ptr.as_ptr()) };
+        let snap = cfg.metrics.snapshot();
         unsafe {
             on_changed(
                 raw_env,
@@ -430,8 +431,8 @@ fn run_startup_sequence(
                 handle,
                 surface.as_raw(),
                 1,
-                cfg.width,
-                cfg.height,
+                snap.width,
+                snap.height,
             );
         }
     }

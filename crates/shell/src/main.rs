@@ -2,8 +2,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use jni::WindowMetrics;
 use jni::roblox::RobloxConfig;
 use shell::{boot, cli};
 
@@ -120,8 +122,7 @@ fn run() -> Result<ExitCode> {
             roblox_version: "2.749.1427".to_string(),
             package_name: ROBLOX_PKG.to_string(),
             abi: abi.clone(),
-            width: 1280,
-            height: 720,
+            metrics: Arc::new(WindowMetrics::headless_default()),
         };
         boot::boot_roblox(&loader, roblox_so, &roblox_cfg, run_secs, dump_jni, debug)?;
     } else {

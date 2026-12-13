@@ -1,11 +1,16 @@
 #![allow(unsafe_code)]
 
+pub mod metrics;
 pub mod roblox;
 
 use std::ffi::c_void;
 use std::ptr;
 
 pub use jni_sys;
+pub use metrics::{
+    DEFAULT_DPI_SCALE, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, WindowMetrics,
+    WindowMetricsSnapshot,
+};
 pub use usagi;
 
 /// proxy JVM passed to guest native libraries
@@ -119,6 +124,7 @@ impl JniVm {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -158,8 +164,7 @@ mod tests {
             roblox_version: "2.749.1427".to_string(),
             package_name: "com.roblox.client".to_string(),
             abi: "x86_64".to_string(),
-            width: 1280,
-            height: 720,
+            metrics: Arc::new(WindowMetrics::headless_default()),
         };
         let handles = roblox::setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
         let env = vm.env().expect("env");
@@ -236,5 +241,187 @@ mod tests {
             ua.to_string_lossy().unwrap(),
             "Roblox/AndroidApp/2.749.1427 (Android 15)"
         );
+    }
+
+    #[test]
+    fn window_metrics_updates_jni_getters_live() {
+        let vm = JniVm::new().expect("usagi VM init");
+        let metrics = Arc::new(WindowMetrics::headless_default());
+        let cfg = roblox::RobloxConfig {
+            files_dir: PathBuf::from("/tmp/files"),
+            cache_dir: PathBuf::from("/tmp/cache"),
+            external_dir: PathBuf::from("/tmp/ext"),
+            assets_dir: PathBuf::from("/tmp/assets"),
+            base_url: "https://www.roblox.com/".to_string(),
+            roblox_version: "2.749.1427".to_string(),
+            package_name: "com.roblox.client".to_string(),
+            abi: "x86_64".to_string(),
+            metrics: Arc::clone(&metrics),
+        };
+        let handles = roblox::setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
+        let env = vm.env().expect("env");
+
+        assert!(metrics.update(900, 1500, 1.5));
+
+        let res_cls = env.find_class("android/content/res/Resources").unwrap();
+        let ctx_cls = env.find_class("android/content/Context").unwrap();
+        let act = handles.activity.as_object(&env).unwrap();
+        let usagi::Output::Object(Some(res_obj)) = ctx_cls
+            .method("getResources", "()Landroid/content/res/Resources;")
+            .unwrap()
+            .call(Some(&act), &[])
+            .unwrap()
+        else {
+            panic!("expected Resources object");
+        };
+        let usagi::Output::Object(Some(dm_obj)) = res_cls
+            .method("getDisplayMetrics", "()Landroid/util/DisplayMetrics;")
+            .unwrap()
+            .call(Some(&res_obj), &[])
+            .unwrap()
+        else {
+            panic!("expected DisplayMetrics object");
+        };
+
+        let dm_cls = env.find_class("android/util/DisplayMetrics").unwrap();
+        assert!(matches!(
+            dm_cls
+                .field("widthPixels", "I")
+                .unwrap()
+                .get(Some(&dm_obj))
+                .unwrap(),
+            usagi::Output::Int(900)
+        ));
+        assert!(matches!(
+            dm_cls
+                .field("heightPixels", "I")
+                .unwrap()
+                .get(Some(&dm_obj))
+                .unwrap(),
+            usagi::Output::Int(1500)
+        ));
+        assert!(matches!(
+            dm_cls
+                .field("densityDpi", "I")
+                .unwrap()
+                .get(Some(&dm_obj))
+                .unwrap(),
+            usagi::Output::Int(240)
+        ));
+        let usagi::Output::Float(density) = dm_cls
+            .field("density", "F")
+            .unwrap()
+            .get(Some(&dm_obj))
+            .unwrap()
+        else {
+            panic!("expected density float");
+        };
+        assert!((density - 1.5).abs() < f32::EPSILON);
+        let usagi::Output::Float(scaled) = dm_cls
+            .field("scaledDensity", "F")
+            .unwrap()
+            .get(Some(&dm_obj))
+            .unwrap()
+        else {
+            panic!("expected scaledDensity float");
+        };
+        assert!((scaled - 1.5).abs() < f32::EPSILON);
+        let usagi::Output::Float(xdpi) = dm_cls
+            .field("xdpi", "F")
+            .unwrap()
+            .get(Some(&dm_obj))
+            .unwrap()
+        else {
+            panic!("expected xdpi float");
+        };
+        assert!((xdpi - 240.0).abs() < f32::EPSILON);
+        let usagi::Output::Float(ydpi) = dm_cls
+            .field("ydpi", "F")
+            .unwrap()
+            .get(Some(&dm_obj))
+            .unwrap()
+        else {
+            panic!("expected ydpi float");
+        };
+        assert!((ydpi - 240.0).abs() < f32::EPSILON);
+
+        let cfg_obj = handles.configuration.as_object(&env).unwrap();
+        let cfg_cls = env.find_class("android/content/res/Configuration").unwrap();
+        assert!(matches!(
+            cfg_cls
+                .field("orientation", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(1)
+        ));
+        assert!(matches!(
+            cfg_cls
+                .field("densityDpi", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(240)
+        ));
+        assert!(matches!(
+            cfg_cls
+                .field("screenWidthDp", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(600)
+        ));
+        assert!(matches!(
+            cfg_cls
+                .field("screenHeightDp", "I")
+                .unwrap()
+                .get(Some(&cfg_obj))
+                .unwrap(),
+            usagi::Output::Int(1000)
+        ));
+
+        let dp_obj = handles.device_params.as_object(&env).unwrap();
+        let dp_cls = env
+            .find_class("com/roblox/engine/jni/model/DeviceParams")
+            .unwrap();
+        assert!(matches!(
+            dp_cls
+                .field("displayPhysicalWidthPixels", "I")
+                .unwrap()
+                .get(Some(&dp_obj))
+                .unwrap(),
+            usagi::Output::Int(900)
+        ));
+        assert!(matches!(
+            dp_cls
+                .field("displayPhysicalHeightPixels", "I")
+                .unwrap()
+                .get(Some(&dp_obj))
+                .unwrap(),
+            usagi::Output::Int(1500)
+        ));
+        let usagi::Output::String(Some(res_str)) = dp_cls
+            .field("displayResolution", "Ljava/lang/String;")
+            .unwrap()
+            .get(Some(&dp_obj))
+            .unwrap()
+        else {
+            panic!("expected displayResolution string");
+        };
+        assert_eq!(res_str.to_string_lossy().unwrap(), "900x1500");
+
+        let pp_obj = handles.platform_params.as_object(&env).unwrap();
+        let pp_cls = env
+            .find_class("com/roblox/engine/jni/model/PlatformParams")
+            .unwrap();
+        let usagi::Output::Float(dpi_scale) = pp_cls
+            .field("dpiScale", "F")
+            .unwrap()
+            .get(Some(&pp_obj))
+            .unwrap()
+        else {
+            panic!("expected dpiScale float");
+        };
+        assert!((dpi_scale - 1.5).abs() < f32::EPSILON);
     }
 }

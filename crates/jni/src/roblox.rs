@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use usagi::{Env, Error, GlobalRef, Value, Vm};
 
+use crate::metrics::WindowMetrics;
+
 /// configuration for the roblox's JNI environment
 #[derive(Debug, Clone)]
 pub struct RobloxConfig {
@@ -14,8 +16,7 @@ pub struct RobloxConfig {
     pub roblox_version: String,
     pub package_name: String,
     pub abi: String,
-    pub width: i32,
-    pub height: i32,
+    pub metrics: Arc<WindowMetrics>,
 }
 
 /// global JNI object whose handles representing the fake host objects
@@ -197,15 +198,34 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     let viewport_mm_point = env.alloc_object(&point_cls)?.into_global();
 
     let dm_cls = env.define_class("android/util/DisplayMetrics")?;
-    let dm_w = cfg.width;
-    let dm_h = cfg.height;
-    dm_cls.register_field_getter("density", "F", |_, _| Ok(Value::Float(2.0)))?;
-    dm_cls.register_field_getter("scaledDensity", "F", |_, _| Ok(Value::Float(2.0)))?;
-    dm_cls.register_field_getter("densityDpi", "I", |_, _| Ok(Value::Int(320)))?;
-    dm_cls.register_field_getter("widthPixels", "I", move |_, _| Ok(Value::Int(dm_w)))?;
-    dm_cls.register_field_getter("heightPixels", "I", move |_, _| Ok(Value::Int(dm_h)))?;
-    dm_cls.register_field_getter("xdpi", "F", |_, _| Ok(Value::Float(320.0)))?;
-    dm_cls.register_field_getter("ydpi", "F", |_, _| Ok(Value::Float(320.0)))?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("density", "F", move |_, _| {
+        Ok(Value::Float(m.snapshot().dpi_scale))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("scaledDensity", "F", move |_, _| {
+        Ok(Value::Float(m.snapshot().dpi_scale))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("densityDpi", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().density_dpi()))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("widthPixels", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().width))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("heightPixels", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().height))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("xdpi", "F", move |_, _| {
+        Ok(Value::Float(m.snapshot().xdpi()))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    dm_cls.register_field_getter("ydpi", "F", move |_, _| {
+        Ok(Value::Float(m.snapshot().ydpi()))
+    })?;
     let display_metrics = env.alloc_object(&dm_cls)?.into_global();
 
     // AssetManager, Configuration, Resources, Surface
@@ -213,13 +233,22 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     let asset_manager = env.alloc_object(&asset_mgr_cls)?.into_global();
 
     let config_cls = env.define_class("android/content/res/Configuration")?;
-    config_cls.register_field_getter("orientation", "I", |_, _| Ok(Value::Int(2)))?;
-    config_cls.register_field_getter("densityDpi", "I", |_, _| Ok(Value::Int(320)))?;
-    let width_dp = cfg.width / 2;
-    let height_dp = cfg.height / 2;
-    config_cls.register_field_getter("screenWidthDp", "I", move |_, _| Ok(Value::Int(width_dp)))?;
-    config_cls
-        .register_field_getter("screenHeightDp", "I", move |_, _| Ok(Value::Int(height_dp)))?;
+    let m = Arc::clone(&cfg.metrics);
+    config_cls.register_field_getter("orientation", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().orientation()))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    config_cls.register_field_getter("densityDpi", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().density_dpi()))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    config_cls.register_field_getter("screenWidthDp", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().screen_width_dp()))
+    })?;
+    let m = Arc::clone(&cfg.metrics);
+    config_cls.register_field_getter("screenHeightDp", "I", move |_, _| {
+        Ok(Value::Int(m.snapshot().screen_height_dp()))
+    })?;
     config_cls.register_field_getter("fontScale", "F", |_, _| Ok(Value::Float(1.0)))?;
     let ll_ref = locale_list.clone();
     config_cls.register_method(
@@ -343,9 +372,6 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     // DeviceParams
     let dp_cls = env.define_class("com/roblox/engine/jni/model/DeviceParams")?;
     let ver = cfg.roblox_version.clone();
-    let res_str = format!("{}x{}", cfg.width, cfg.height);
-    let width = cfg.width;
-    let height = cfg.height;
     dp_cls.register_field_getter("appBuildVariant", "Ljava/lang/String;", |env, _| {
         Ok(Value::String(env.new_string("googleProdRelease")?))
     })?;
@@ -363,14 +389,20 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         Ok(Value::String(env.new_string("tegu")?))
     })?;
     dp_cls.register_field_getter("deviceTotalMemoryMB", "I", |_, _| Ok(Value::Int(8192)))?;
+    let m = Arc::clone(&cfg.metrics);
     dp_cls.register_field_getter("displayPhysicalHeightPixels", "I", move |_, _| {
-        Ok(Value::Int(height))
+        Ok(Value::Int(m.snapshot().height))
     })?;
+    let m = Arc::clone(&cfg.metrics);
     dp_cls.register_field_getter("displayPhysicalWidthPixels", "I", move |_, _| {
-        Ok(Value::Int(width))
+        Ok(Value::Int(m.snapshot().width))
     })?;
+    let m = Arc::clone(&cfg.metrics);
     dp_cls.register_field_getter("displayResolution", "Ljava/lang/String;", move |env, _| {
-        Ok(Value::String(env.new_string(&res_str)?))
+        let s = m.snapshot();
+        Ok(Value::String(
+            env.new_string(&format!("{}x{}", s.width, s.height))?,
+        ))
     })?;
     dp_cls.register_field_getter("isChrome", "Z", |_, _| Ok(Value::Boolean(false)))?;
     dp_cls.register_field_getter("isLowRamDevice", "Z", |_, _| Ok(Value::Boolean(false)))?;
@@ -409,7 +441,10 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     pp_cls.register_field_getter("assetFolderPath", "Ljava/lang/String;", move |env, _| {
         Ok(Value::String(env.new_string(&assets_str)?))
     })?;
-    pp_cls.register_field_getter("dpiScale", "F", |_, _| Ok(Value::Float(2.0)))?;
+    let m = Arc::clone(&cfg.metrics);
+    pp_cls.register_field_getter("dpiScale", "F", move |_, _| {
+        Ok(Value::Float(m.snapshot().dpi_scale))
+    })?;
     pp_cls.register_field_getter("isKeyboardDevice", "Z", |_, _| Ok(Value::Boolean(true)))?;
     pp_cls.register_field_getter("isMouseDevice", "Z", |_, _| Ok(Value::Boolean(true)))?;
     pp_cls.register_field_getter("isTouchDevice", "Z", |_, _| Ok(Value::Boolean(false)))?;
