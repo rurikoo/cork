@@ -401,18 +401,18 @@ fn set_pointer_locked_requires_constraints_and_relative_pointer_manager() {
     // missing both managers
     let mut input = InputState::new();
     input.pointer = Some(WlPointer::inert(backend.clone()));
-    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.set_pointer_locked(true, Some(&surface), &qh));
     assert!(!input.pointer_locked);
 
     // missing relative_pointer_manager
     input.pointer_constraints = Some(ZwpPointerConstraintsV1::inert(backend.clone()));
-    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.set_pointer_locked(true, Some(&surface), &qh));
     assert!(!input.pointer_locked);
 
     // missing pointer_constraints
     input.pointer_constraints = None;
     input.relative_pointer_manager = Some(ZwpRelativePointerManagerV1::inert(backend));
-    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.set_pointer_locked(true, Some(&surface), &qh));
     assert!(!input.pointer_locked);
 }
 

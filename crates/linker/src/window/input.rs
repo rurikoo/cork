@@ -1,16 +1,10 @@
 use std::time::Instant;
 
-use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_pointer::WlPointer;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Proxy, QueueHandle};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
-    self, WpCursorShapeDeviceV1,
-};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     Lifetime, ZwpPointerConstraintsV1,
@@ -23,7 +17,6 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 };
 
 use super::WindowEvent;
-use super::cursor::FallbackCursor;
 use super::pointer::PendingPointerFrame;
 use super::repeat::KeyRepeatState;
 use super::state::WaylandState;
@@ -37,9 +30,6 @@ pub(crate) struct InputState {
     pub(crate) seat: Option<WlSeat>,
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) keyboard: Option<WlKeyboard>,
-    pub(crate) cursor_shape_manager: Option<WpCursorShapeManagerV1>,
-    pub(crate) cursor_shape_device: Option<WpCursorShapeDeviceV1>,
-    pub(crate) fallback_cursor: Option<FallbackCursor>,
     pub(crate) relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) pointer_constraints: Option<ZwpPointerConstraintsV1>,
@@ -69,14 +59,6 @@ impl InputState {
         }
     }
 
-    pub(crate) fn ensure_cursor_shape_device(&mut self, qh: &QueueHandle<WaylandState>) {
-        if self.cursor_shape_device.is_none()
-            && let (Some(mgr), Some(ptr)) = (&self.cursor_shape_manager, &self.pointer)
-        {
-            self.cursor_shape_device = Some(mgr.get_pointer(ptr, qh, ()));
-        }
-    }
-
     pub(crate) fn ensure_text_input(&mut self, qh: &QueueHandle<WaylandState>) {
         if self.text_input.is_none()
             && let (Some(mgr), Some(seat)) = (&self.text_input_manager, &self.seat)
@@ -85,30 +67,9 @@ impl InputState {
         }
     }
 
-    pub(crate) fn apply_cursor_visibility(
-        &mut self,
-        compositor: Option<&WlCompositor>,
-        shm: Option<&WlShm>,
-        qh: &QueueHandle<WaylandState>,
-    ) {
-        let Some(serial) = self.pointer_enter_serial else {
-            return;
-        };
-        if self.pointer_locked {
-            if let Some(ref pointer) = self.pointer {
-                pointer.set_cursor(serial, None, 0, 0);
-            }
-        } else if let Some(ref device) = self.cursor_shape_device {
-            device.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
-        } else if let Some(ref pointer) = self.pointer {
-            if self.fallback_cursor.is_none()
-                && let (Some(compositor), Some(shm)) = (compositor, shm)
-            {
-                self.fallback_cursor = FallbackCursor::new(compositor, shm, qh);
-            }
-            if let Some(ref cursor) = self.fallback_cursor {
-                pointer.set_cursor(serial, Some(cursor.surface()), 0, 0);
-            }
+    pub(crate) fn hide_cursor(&self) {
+        if let (Some(serial), Some(pointer)) = (self.pointer_enter_serial, &self.pointer) {
+            pointer.set_cursor(serial, None, 0, 0);
         }
     }
 
@@ -116,8 +77,6 @@ impl InputState {
         &mut self,
         locked: bool,
         surface: Option<&WlSurface>,
-        compositor: Option<&WlCompositor>,
-        shm: Option<&WlShm>,
         qh: &QueueHandle<WaylandState>,
     ) -> bool {
         if locked {
@@ -142,7 +101,7 @@ impl InputState {
             ));
             self.relative_pointer = Some(rel_mgr.get_relative_pointer(pointer, qh, ()));
             self.pointer_locked = true;
-            self.apply_cursor_visibility(compositor, shm, qh);
+            self.hide_cursor();
             true
         } else {
             if !self.pointer_locked
@@ -158,7 +117,7 @@ impl InputState {
                 rp.destroy();
             }
             self.pointer_locked = false;
-            self.apply_cursor_visibility(compositor, shm, qh);
+            self.hide_cursor();
             false
         }
     }
@@ -236,9 +195,6 @@ impl InputState {
         if let Some(rp) = self.relative_pointer.take() {
             rp.destroy();
         }
-        if let Some(dev) = self.cursor_shape_device.take() {
-            dev.destroy();
-        }
         if let Some(ptr) = self.pointer.take()
             && ptr.version() >= 3
         {
@@ -270,9 +226,6 @@ impl InputState {
     pub(crate) fn destroy(&mut self) {
         self.release_pointer(None);
         self.release_keyboard(None);
-        if let Some(cursor) = self.fallback_cursor.take() {
-            cursor.destroy();
-        }
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
         }
@@ -280,9 +233,6 @@ impl InputState {
             && seat.version() >= 5
         {
             seat.release();
-        }
-        if let Some(mgr) = self.cursor_shape_manager.take() {
-            mgr.destroy();
         }
         if let Some(mgr) = self.relative_pointer_manager.take() {
             mgr.destroy();

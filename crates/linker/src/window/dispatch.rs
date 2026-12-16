@@ -1,12 +1,8 @@
-use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -26,15 +22,11 @@ use super::WindowEvent;
 use super::state::{ConfigureState, OutputEntry, WaylandState};
 
 delegate_noop!(WaylandState: ignore WlCompositor);
-delegate_noop!(WaylandState: ignore WlShm);
-delegate_noop!(WaylandState: ignore WlShmPool);
-delegate_noop!(WaylandState: ignore WlBuffer);
 delegate_noop!(WaylandState: ignore ZxdgDecorationManagerV1);
 delegate_noop!(WaylandState: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
 delegate_noop!(WaylandState: ignore WpViewport);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
-delegate_noop!(WaylandState: ignore WpCursorShapeManagerV1);
 delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(WaylandState: ignore ZwpPointerConstraintsV1);
 delegate_noop!(WaylandState: ignore ZwpTextInputManagerV3);
@@ -57,9 +49,6 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
-                "wl_shm" if state.shm.is_none() => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
                 "xdg_wm_base" if state.wm_base.is_none() => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                 }
@@ -80,11 +69,6 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wl_seat" if state.input.seat.is_none() => {
                     state.input.seat = Some(registry.bind(name, version.min(9), qh, ()));
                     state.input.ensure_text_input(qh);
-                }
-                "wp_cursor_shape_manager_v1" if state.input.cursor_shape_manager.is_none() => {
-                    state.input.cursor_shape_manager =
-                        Some(registry.bind(name, version.min(1), qh, ()));
-                    state.input.ensure_cursor_shape_device(qh);
                 }
                 "zwp_relative_pointer_manager_v1"
                     if state.input.relative_pointer_manager.is_none() =>

@@ -4,9 +4,6 @@ use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
-    self, WpCursorShapeDeviceV1,
-};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
     self, ZwpLockedPointerV1,
 };
@@ -35,7 +32,6 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             if caps.contains(wl_seat::Capability::Pointer) {
                 if state.input.pointer.is_none() {
                     state.input.pointer = Some(seat.get_pointer(qh, ()));
-                    state.input.ensure_cursor_shape_device(qh);
                 }
             } else {
                 state.input.release_pointer(Some(&mut state.events));
@@ -59,7 +55,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
         event: wl_pointer::Event,
         (): &(),
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
     ) {
         let flush_now = pointer.version() < 5;
         match event {
@@ -73,7 +69,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     return;
                 }
                 state.input.pointer_enter_serial = Some(serial);
-                state.apply_cursor_visibility(qh);
+                state.input.hide_cursor();
                 state
                     .input
                     .pending_pointer
@@ -225,18 +221,6 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WpCursorShapeDeviceV1, ()> for WaylandState {
-    fn event(
-        _state: &mut Self,
-        _device: &WpCursorShapeDeviceV1,
-        _event: wp_cursor_shape_device_v1::Event,
-        (): &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -268,10 +252,10 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
         event: zwp_locked_pointer_v1::Event,
         (): &(),
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
     ) {
         if matches!(event, zwp_locked_pointer_v1::Event::Locked) {
-            state.apply_cursor_visibility(qh);
+            state.input.hide_cursor();
         }
     }
 }

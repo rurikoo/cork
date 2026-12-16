@@ -1,4 +1,3 @@
-mod cursor;
 mod dispatch;
 mod events;
 mod input;
@@ -214,13 +213,10 @@ impl WaylandWindow {
 
     pub fn set_pointer_locked(&mut self, locked: bool) -> bool {
         let qh = self.event_queue.handle();
-        let locked_now = self.state.input.set_pointer_locked(
-            locked,
-            self.state.wl_surface.as_ref(),
-            self.state.compositor.as_ref(),
-            self.state.shm.as_ref(),
-            &qh,
-        );
+        let locked_now =
+            self.state
+                .input
+                .set_pointer_locked(locked, self.state.wl_surface.as_ref(), &qh);
         let _ = self.conn.flush();
         locked_now
     }
