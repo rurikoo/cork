@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{RobloxConfig, setup_roblox_jni};
+use super::input::TextBoxMeta;
+use super::{RobloxConfig, TextBoxCommand, setup_roblox_jni};
 use crate::{JniVm, WindowMetrics};
 
 fn test_config(metrics: Arc<WindowMetrics>) -> RobloxConfig {
@@ -30,6 +31,38 @@ fn float_field(cls: &usagi::Class<'_>, obj: &usagi::Object<'_>, name: &str) -> f
         panic!("expected float field {name}");
     };
     v
+}
+
+fn bool_field(cls: &usagi::Class<'_>, obj: &usagi::Object<'_>, name: &str) -> bool {
+    let usagi::Output::Boolean(v) = cls.field(name, "Z").unwrap().get(Some(obj)).unwrap() else {
+        panic!("expected bool field {name}");
+    };
+    v
+}
+
+fn textbox_info_args(meta: TextBoxMeta, extra_floats: bool) -> Vec<usagi::Value<'static>> {
+    use usagi::Value::{Boolean, Float, Int};
+    let mut args = vec![
+        Float(0.0),
+        Float(0.0),
+        Float(100.0),
+        Float(30.0),
+        Float(14.0),
+        Boolean(meta.multiline),
+        Int(0),
+        Int(0),
+        Int(0),
+        Int(0),
+        Int(0),
+        Int(0),
+        Boolean(meta.manual_focus_release),
+        Boolean(false),
+        Boolean(meta.editable),
+    ];
+    if extra_floats {
+        args.extend([const { Float(0.0) }; 4]);
+    }
+    args
 }
 
 #[test]
@@ -202,4 +235,163 @@ fn window_metrics_updates_jni_getters_live() {
         .find_class("com/roblox/engine/jni/model/PlatformParams")
         .unwrap();
     assert!((float_field(&pp_cls, &pp_obj, "dpiScale") - 1.5).abs() < f32::EPSILON);
+}
+
+#[test]
+fn input_classes_configuration_and_textbox_callbacks() {
+    use usagi::Value::{Array, Boolean, Long, Null, Object, String as JStr};
+
+    let vm = JniVm::new().expect("usagi VM init");
+    let cfg = test_config(Arc::new(WindowMetrics::headless_default()));
+    let handles = setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
+    let env = vm.env().expect("env");
+
+    for cls in [
+        "com/roblox/engine/jni/NativeGLInterface",
+        "com/roblox/engine/jni/NativeInputInterface",
+    ] {
+        assert!(env.find_class(cls).is_ok(), "missing {cls}");
+    }
+
+    let cfg_obj = handles.configuration.as_object(&env).unwrap();
+    let cfg_cls = env.find_class("android/content/res/Configuration").unwrap();
+    for (field, expected) in [
+        ("keyboard", 2),
+        ("keyboardHidden", 1),
+        ("hardKeyboardHidden", 1),
+        ("touchscreen", 1),
+        ("navigation", 1),
+    ] {
+        assert_eq!(int_field(&cfg_cls, &cfg_obj, field), expected);
+    }
+
+    let info_cls = env
+        .find_class("com/roblox/engine/jni/model/NativeTextBoxInfo")
+        .unwrap();
+    let m15 = TextBoxMeta {
+        multiline: true,
+        manual_focus_release: false,
+        editable: true,
+    };
+    let info15 = env
+        .new_object(
+            &info_cls,
+            "(FFFFFZIIIIIIZZZ)V",
+            &textbox_info_args(m15, false),
+        )
+        .unwrap();
+    assert!(bool_field(&info_cls, &info15, "multiline"));
+    assert!(!bool_field(&info_cls, &info15, "manualFocusRelease"));
+    assert!(bool_field(&info_cls, &info15, "editable"));
+
+    let m19 = TextBoxMeta {
+        multiline: false,
+        manual_focus_release: true,
+        editable: false,
+    };
+    let info19 = env
+        .new_object(
+            &info_cls,
+            "(FFFFFZIIIIIIZZZFFFF)V",
+            &textbox_info_args(m19, true),
+        )
+        .unwrap();
+    assert!(!bool_field(&info_cls, &info19, "multiline"));
+    assert!(bool_field(&info_cls, &info19, "manualFocusRelease"));
+    assert!(!bool_field(&info_cls, &info19, "editable"));
+
+    let show_sig = "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V";
+    let str_sig = "(Ljava/lang/String;)V";
+    let utf8 = |s: &str| {
+        let bytes: Vec<i8> = s.bytes().map(u8::cast_signed).collect();
+        Array(env.new_primitive_array_from_slice(&bytes).unwrap())
+    };
+    let helper = handles.native_helper.as_object(&env).unwrap();
+    let h_cls = env
+        .find_class("com/roblox/client/startup/NativeHelper")
+        .unwrap();
+    let gl_cls = env
+        .find_class("com/roblox/engine/jni/NativeGLJavaInterface")
+        .unwrap();
+
+    let h_call = |n, s, a: &[usagi::Value<'_>]| {
+        h_cls.method(n, s).unwrap().call(Some(&helper), a).unwrap();
+    };
+    let gl_call = |n, s, a: &[usagi::Value<'_>]| {
+        gl_cls.static_method(n, s).unwrap().call(None, a).unwrap();
+    };
+    let jstr = |s| JStr(env.new_string(s).unwrap());
+
+    h_call(
+        "gameActivity_showKeyboard",
+        show_sig,
+        &[
+            Long(0x1234),
+            Boolean(true),
+            utf8("café 日本語"),
+            Object(info15),
+        ],
+    );
+    h_call(
+        "gameActivity_onLuaTextBoxChanged",
+        str_sig,
+        &[jstr("updated 1")],
+    );
+    h_call("gameActivity_onLuaTextBoxPropertyChanged", "()V", &[]);
+    h_call(
+        "gameActivity_onMotionEventListening",
+        str_sig,
+        &[jstr("gyro")],
+    );
+    h_call("gameActivity_hideKeyboard", "()V", &[]);
+
+    gl_call(
+        "showKeyboard",
+        show_sig,
+        &[Long(0x5678), Boolean(false), utf8("héllo"), Object(info19)],
+    );
+    gl_call(
+        "showKeyboard",
+        show_sig,
+        &[Long(0x9abc), Boolean(false), Null, Null],
+    );
+    gl_call("onLuaTextBoxChangedCallback", str_sig, &[jstr("updated 2")]);
+    gl_call("onLuaTextBoxPropertyChangedCallback", "()V", &[]);
+    gl_call("listenToMotionEvents", str_sig, &[jstr("accel")]);
+    gl_call("hideKeyboard", "()V", &[]);
+
+    let cmds: Vec<TextBoxCommand> = handles.textbox_commands.lock().unwrap().drain(..).collect();
+    assert_eq!(
+        cmds,
+        vec![
+            TextBoxCommand::Show {
+                textbox_ptr: 0x1234,
+                use_overlay: true,
+                initial_text: "café 日本語".to_string(),
+                multiline: true,
+                manual_focus_release: false,
+                editable: true,
+            },
+            TextBoxCommand::LuaTextChanged("updated 1".to_string()),
+            TextBoxCommand::Hide,
+            TextBoxCommand::Show {
+                textbox_ptr: 0x5678,
+                use_overlay: false,
+                initial_text: "héllo".to_string(),
+                multiline: false,
+                manual_focus_release: true,
+                editable: false,
+            },
+            TextBoxCommand::Show {
+                textbox_ptr: 0x9abc,
+                use_overlay: false,
+                initial_text: String::new(),
+                multiline: false,
+                manual_focus_release: false,
+                editable: true,
+            },
+            TextBoxCommand::LuaTextChanged("updated 2".to_string()),
+            TextBoxCommand::Hide,
+        ]
+    );
 }

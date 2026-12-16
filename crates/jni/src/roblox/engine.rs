@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use usagi::{Env, Error, GlobalRef, Value};
 
+use super::TextBoxCommand;
 use super::android::AndroidHandles;
+use super::input;
 use super::params::ParamHandles;
 
 pub(super) struct EngineHandles {
@@ -17,6 +20,7 @@ pub(super) fn register(
     android: &AndroidHandles,
     params: &ParamHandles,
     bootstrap_requested: Arc<Mutex<bool>>,
+    textbox_commands: &Arc<Mutex<VecDeque<TextBoxCommand>>>,
 ) -> Result<EngineHandles, Error> {
     let ctx_cls = env.find_class("android/content/Context")?;
     let app_cls = env.find_class("android/app/Application")?;
@@ -44,6 +48,8 @@ pub(super) fn register(
     let local_storage_manager = env.alloc_object(&lsm_cls)?.into_global();
 
     let gl_java_cls = env.define_class("com/roblox/engine/jni/NativeGLJavaInterface")?;
+    env.define_class("com/roblox/engine/jni/NativeGLInterface")?;
+    env.define_class("com/roblox/engine/jni/NativeInputInterface")?;
     let dsp_ref = params.device_static.clone();
     gl_java_cls.register_static_method(
         "getDeviceStaticParams",
@@ -101,6 +107,7 @@ pub(super) fn register(
         "(IILjava/lang/String;Ljava/lang/String;)V",
         |_, _, _| Ok(Value::Void),
     )?;
+    input::register_callbacks(&gl_java_cls, &helper_cls, textbox_commands)?;
     let native_helper = env.alloc_object(&helper_cls)?.into_global();
 
     let device_utils_cls = env.define_class("com/roblox/platform/util/DeviceUtils")?;

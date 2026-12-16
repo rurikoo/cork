@@ -190,6 +190,15 @@ pub(super) fn register(env: &Env<'_>, cfg: &RobloxConfig) -> Result<AndroidHandl
     reg_int(&config_cls, "densityDpi", Snap::density_dpi)?;
     reg_int(&config_cls, "screenWidthDp", Snap::screen_width_dp)?;
     reg_int(&config_cls, "screenHeightDp", Snap::screen_height_dp)?;
+    for (field, val) in [
+        ("keyboard", 2),
+        ("keyboardHidden", 1),
+        ("hardKeyboardHidden", 1),
+        ("touchscreen", 1),
+        ("navigation", 1),
+    ] {
+        config_cls.register_field_getter(field, "I", move |_, _| Ok(Value::Int(val)))?;
+    }
     config_cls.register_field_getter("fontScale", "F", |_, _| Ok(Value::Float(1.0)))?;
     register_obj_method(
         &config_cls,
