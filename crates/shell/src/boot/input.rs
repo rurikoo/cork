@@ -113,6 +113,7 @@ pub(super) struct InputBridge<'vm, 'env> {
     gl_cls: Option<Class<'env>>,
     fns: InputFns,
     state: InputStateMachine,
+    debug: bool,
 }
 
 impl<'vm, 'env> InputBridge<'vm, 'env> {
@@ -136,6 +137,7 @@ impl<'vm, 'env> InputBridge<'vm, 'env> {
             gl_cls,
             fns,
             state: InputStateMachine::default(),
+            debug,
         }
     }
 
@@ -144,6 +146,9 @@ impl<'vm, 'env> InputBridge<'vm, 'env> {
             return;
         };
         while let Some(cmd) = guard.pop_front() {
+            if self.debug {
+                println!("[input] textbox cmd: {cmd:?}");
+            }
             self.state.apply_textbox_command(cmd);
         }
     }

@@ -46,6 +46,7 @@ pub struct RobloxConfig {
 pub struct RobloxHandles {
     pub application: GlobalRef,
     pub activity: GlobalRef,
+    pub input_connection: GlobalRef,
     pub asset_manager: GlobalRef,
     pub configuration: GlobalRef,
     pub surface: GlobalRef,
@@ -79,6 +80,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     Ok(RobloxHandles {
         application: engine.application,
         activity: engine.activity,
+        input_connection: engine.input_connection,
         asset_manager: android.asset_manager,
         configuration: android.configuration,
         surface: android.surface,

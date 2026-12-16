@@ -18,6 +18,7 @@ pub(super) struct EngineSettings<'env> {
 pub(super) struct ActivitySession<'env> {
     pub(super) lifecycle: GameActivityLifecycle,
     _activity: Object<'env>,
+    _input_connection: Object<'env>,
     _configuration: Object<'env>,
     _surface: Object<'env>,
 }
@@ -253,6 +254,25 @@ pub(super) fn initialize_game_activity<'env>(
     anyhow::ensure!(handle != 0, "GameActivity.initializeNativeCode returned 0");
 
     let game_act_cls = env.find_class("com/google/androidgamesdk/GameActivity")?;
+    let input_connection = handles.input_connection.as_object(env)?;
+    if let Ok(ptr) = game_act_cls.native_method_ptr(
+        "setInputConnectionNative",
+        "(JLcom/google/androidgamesdk/gametextinput/InputConnection;)V",
+    ) {
+        let set_input_connection: unsafe extern "C" fn(*mut JNIEnv, jobject, jlong, jobject) =
+            unsafe { super::cast_fn(ptr.as_ptr()) };
+        unsafe {
+            set_input_connection(
+                raw_env,
+                activity.as_raw(),
+                handle,
+                input_connection.as_raw(),
+            );
+        }
+        if debug {
+            println!("[boot] GameActivity.setInputConnectionNative wired");
+        }
+    }
     let lifecycle = GameActivityLifecycle::new(
         raw_env,
         activity.as_raw(),
@@ -265,6 +285,7 @@ pub(super) fn initialize_game_activity<'env>(
     Ok(ActivitySession {
         lifecycle,
         _activity: activity,
+        _input_connection: input_connection,
         _configuration: configuration,
         _surface: surface,
     })

@@ -1,12 +1,29 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use usagi::{Class, Env, Error, Value};
+use usagi::{Class, Env, Error, GlobalRef, Value};
 
 use super::TextBoxCommand;
 
 const SHOW_KEYBOARD_SIG: &str = "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V";
 const TEXTBOX_INFO_CTORS: [&str; 2] = ["(FFFFFZIIIIIIZZZ)V", "(FFFFFZIIIIIIZZZFFFF)V"];
+const TYPE_TEXT_FLAG_MULTI_LINE: i32 = 0x20000;
+
+#[derive(Debug, Clone, Default)]
+struct GameTextStateData {
+    text: String,
+    selection_start: i32,
+    selection_end: i32,
+    composing_start: i32,
+    composing_end: i32,
+}
+
+#[derive(Default)]
+struct GameTextInputBridge {
+    active: bool,
+    text: String,
+    multiline: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TextBoxMeta {
@@ -29,6 +46,13 @@ fn bool_arg(args: &[Value<'_>], idx: usize, default: bool) -> bool {
     match args.get(idx) {
         Some(Value::Boolean(v)) => *v,
         _ => default,
+    }
+}
+
+fn int_arg(args: &[Value<'_>], idx: usize) -> i32 {
+    match args.get(idx) {
+        Some(Value::Int(v)) => *v,
+        _ => 0,
     }
 }
 
@@ -125,7 +149,123 @@ pub(super) fn register_types(env: &Env<'_>) -> Result<(), Error> {
     register_meta_bool(&cls, "multiline", |m| m.multiline)?;
     register_meta_bool(&cls, "manualFocusRelease", |m| m.manual_focus_release)?;
     register_meta_bool(&cls, "editable", |m| m.editable)?;
+    register_game_text_state(env)?;
     Ok(())
+}
+
+fn register_game_text_state(env: &Env<'_>) -> Result<(), Error> {
+    let cls = env.define_class("com/google/androidgamesdk/gametextinput/State")?;
+    let cls_global = cls.to_global();
+    cls.register_constructor("(Ljava/lang/String;IIII)V", move |env, args| {
+        let text = match args.first() {
+            Some(Value::String(s)) => s.to_string_lossy()?,
+            _ => String::new(),
+        };
+        let data = GameTextStateData {
+            text,
+            selection_start: int_arg(args, 1),
+            selection_end: int_arg(args, 2),
+            composing_start: int_arg(args, 3),
+            composing_end: int_arg(args, 4),
+        };
+        let c = cls_global.as_class(env)?;
+        env.new_object_with_data(&c, data)
+    })?;
+    cls.register_field_getter("text", "Ljava/lang/String;", |env, this| {
+        let text = this
+            .downcast_ref::<GameTextStateData>()
+            .map_or("", |d| d.text.as_str());
+        Ok(Value::String(env.new_string(text)?))
+    })?;
+    for (field, get) in [
+        (
+            "selectionStart",
+            (|d: &GameTextStateData| d.selection_start) as fn(&GameTextStateData) -> i32,
+        ),
+        ("selectionEnd", |d| d.selection_end),
+        ("composingRegionStart", |d| d.composing_start),
+        ("composingRegionEnd", |d| d.composing_end),
+    ] {
+        cls.register_field_getter(field, "I", move |_, this| {
+            let val = this.downcast_ref::<GameTextStateData>().map_or(0, get);
+            Ok(Value::Int(val))
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn register_game_text_input(
+    env: &Env<'_>,
+    game_act_cls: &Class<'_>,
+    textbox_commands: &Arc<Mutex<VecDeque<TextBoxCommand>>>,
+) -> Result<GlobalRef, Error> {
+    let bridge = Arc::new(Mutex::new(GameTextInputBridge::default()));
+
+    let b = Arc::clone(&bridge);
+    game_act_cls.register_method("setImeEditorInfoFields", "(III)V", move |_, _, args| {
+        if let Ok(mut guard) = b.lock() {
+            guard.multiline = (int_arg(args, 0) & TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+        }
+        Ok(Value::Void)
+    })?;
+
+    let ic_cls = env.define_class("com/google/androidgamesdk/gametextinput/InputConnection")?;
+
+    let b = Arc::clone(&bridge);
+    let q = Arc::clone(textbox_commands);
+    ic_cls.register_method(
+        "setState",
+        "(Lcom/google/androidgamesdk/gametextinput/State;)V",
+        move |_, _, args| {
+            let text = match args.first() {
+                Some(Value::Object(obj)) => obj
+                    .downcast_ref::<GameTextStateData>()
+                    .map(|d| d.text.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let active = if let Ok(mut guard) = b.lock() {
+                guard.text.clone_from(&text);
+                guard.active
+            } else {
+                false
+            };
+            if active {
+                push_command(&q, TextBoxCommand::LuaTextChanged(text));
+            }
+            Ok(Value::Void)
+        },
+    )?;
+
+    let b = Arc::clone(&bridge);
+    let q = Arc::clone(textbox_commands);
+    ic_cls.register_method("setSoftKeyboardActive", "(ZI)V", move |_, _, args| {
+        let active = bool_arg(args, 0, false);
+        let (initial_text, multiline) = b.lock().map_or_else(
+            |_| (String::new(), false),
+            |mut guard| {
+                guard.active = active;
+                (guard.text.clone(), guard.multiline)
+            },
+        );
+        let cmd = if active {
+            TextBoxCommand::Show {
+                textbox_ptr: 0,
+                use_overlay: false,
+                initial_text,
+                multiline,
+                manual_focus_release: false,
+                editable: true,
+            }
+        } else {
+            TextBoxCommand::Hide
+        };
+        push_command(&q, cmd);
+        Ok(Value::Void)
+    })?;
+
+    ic_cls.register_method("restartInput", "()V", |_, _, _| Ok(Value::Void))?;
+    env.alloc_object(&ic_cls).map(usagi::Object::into_global)
 }
 
 pub(super) fn register_callbacks(

@@ -11,6 +11,7 @@ use super::params::ParamHandles;
 pub(super) struct EngineHandles {
     pub application: GlobalRef,
     pub activity: GlobalRef,
+    pub input_connection: GlobalRef,
     pub native_helper: GlobalRef,
     pub local_storage_manager: GlobalRef,
 }
@@ -150,9 +151,7 @@ pub(super) fn register(
         "()Landroidx/core/graphics/Insets;",
         move |env, _, _| Ok(Value::Object(ins_ref2.as_object(env)?)),
     )?;
-    game_act_cls.register_method("setImeEditorInfoFields", "(III)V", |_, _, _| {
-        Ok(Value::Void)
-    })?;
+    let input_connection = input::register_game_text_input(env, &game_act_cls, textbox_commands)?;
 
     let main_act_cls = env.define_class("com/roblox/client/startup/MainGameActivity")?;
     main_act_cls.set_superclass(&game_act_cls)?;
@@ -182,6 +181,7 @@ pub(super) fn register(
     Ok(EngineHandles {
         application,
         activity,
+        input_connection,
         native_helper,
         local_storage_manager,
     })

@@ -395,3 +395,181 @@ fn input_classes_configuration_and_textbox_callbacks() {
         ]
     );
 }
+
+#[test]
+fn string_get_bytes_works_via_raw_jni_env() {
+    let vm = JniVm::new().expect("usagi VM init");
+    let cfg = test_config(Arc::new(WindowMetrics::headless_default()));
+    let _handles = setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
+    let env = vm.env().expect("env");
+    let raw_env = env.raw_jni_env().as_ptr();
+
+    for sample in ["", "hello_roblox", "café 日本語"] {
+        let jstr = env.new_string(sample).unwrap();
+        let utf8 = env.new_string("UTF-8").unwrap();
+        let bytes = unsafe {
+            let vtbl = &**raw_env;
+            let cls = (vtbl.v1_1.GetObjectClass)(raw_env, jstr.as_raw().cast());
+            assert!(!cls.is_null(), "GetObjectClass returned null");
+            let mid = (vtbl.v1_1.GetMethodID)(
+                raw_env,
+                cls,
+                c"getBytes".as_ptr(),
+                c"(Ljava/lang/String;)[B".as_ptr(),
+            );
+            assert!(!mid.is_null(), "GetMethodID(getBytes) returned null");
+            let arr =
+                (vtbl.v1_1.CallObjectMethod)(raw_env, jstr.as_raw().cast(), mid, utf8.as_raw());
+            assert!(!arr.is_null(), "CallObjectMethod(getBytes) returned null");
+            let len = usize::try_from((vtbl.v1_1.GetArrayLength)(raw_env, arr)).unwrap();
+            assert_eq!(len, sample.len());
+            let elems = (vtbl.v1_1.GetByteArrayElements)(raw_env, arr, std::ptr::null_mut());
+            let out = if len > 0 {
+                assert!(!elems.is_null());
+                std::slice::from_raw_parts(elems.cast::<u8>(), len).to_vec()
+            } else {
+                Vec::new()
+            };
+            if !elems.is_null() {
+                (vtbl.v1_1.ReleaseByteArrayElements)(raw_env, arr, elems, jni_sys::JNI_ABORT);
+            }
+            out
+        };
+        assert_eq!(bytes, sample.as_bytes());
+    }
+
+    let str_cls = env.find_class("java/lang/String").unwrap();
+    let sample = env.new_string("abc").unwrap();
+    let usagi::Output::Array(Some(arr)) = str_cls
+        .method("getBytes", "()[B")
+        .unwrap()
+        .call(Some(sample.as_object()), &[])
+        .unwrap()
+    else {
+        panic!("expected byte array from getBytes()");
+    };
+    let bytes: Vec<u8> = arr
+        .to_vec::<i8>()
+        .unwrap()
+        .into_iter()
+        .map(i8::cast_unsigned)
+        .collect();
+    assert_eq!(bytes, b"abc");
+}
+
+#[test]
+fn game_text_input_state_and_input_connection_emit_textbox_commands() {
+    use usagi::Value::{Boolean, Int, Object, String as JStr};
+
+    let vm = JniVm::new().expect("usagi VM init");
+    let cfg = test_config(Arc::new(WindowMetrics::headless_default()));
+    let handles = setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
+    let env = vm.env().expect("env");
+
+    let state_cls = env
+        .find_class("com/google/androidgamesdk/gametextinput/State")
+        .unwrap();
+    let state = env
+        .new_object(
+            &state_cls,
+            "(Ljava/lang/String;IIII)V",
+            &[
+                JStr(env.new_string("seed").unwrap()),
+                Int(4),
+                Int(4),
+                Int(-1),
+                Int(-1),
+            ],
+        )
+        .unwrap();
+    let usagi::Output::String(Some(state_text)) = state_cls
+        .field("text", "Ljava/lang/String;")
+        .unwrap()
+        .get(Some(&state))
+        .unwrap()
+    else {
+        panic!("expected State.text string");
+    };
+    assert_eq!(state_text.to_string_lossy().unwrap(), "seed");
+    assert_eq!(int_field(&state_cls, &state, "selectionStart"), 4);
+    assert_eq!(int_field(&state_cls, &state, "selectionEnd"), 4);
+    assert_eq!(int_field(&state_cls, &state, "composingRegionStart"), -1);
+    assert_eq!(int_field(&state_cls, &state, "composingRegionEnd"), -1);
+
+    let game_act_cls = env
+        .find_class("com/google/androidgamesdk/GameActivity")
+        .unwrap();
+    let act = handles.activity.as_object(&env).unwrap();
+    game_act_cls
+        .method("setImeEditorInfoFields", "(III)V")
+        .unwrap()
+        .call(Some(&act), &[Int(0x0002_0001), Int(0), Int(0x0200_0000)])
+        .unwrap();
+
+    let ic_cls = env
+        .find_class("com/google/androidgamesdk/gametextinput/InputConnection")
+        .unwrap();
+    let ic = handles.input_connection.as_object(&env).unwrap();
+    ic_cls
+        .method(
+            "setState",
+            "(Lcom/google/androidgamesdk/gametextinput/State;)V",
+        )
+        .unwrap()
+        .call(Some(&ic), &[Object(state)])
+        .unwrap();
+    ic_cls
+        .method("setSoftKeyboardActive", "(ZI)V")
+        .unwrap()
+        .call(Some(&ic), &[Boolean(true), Int(0)])
+        .unwrap();
+
+    let state2 = env
+        .new_object(
+            &state_cls,
+            "(Ljava/lang/String;IIII)V",
+            &[
+                JStr(env.new_string("lua-updated").unwrap()),
+                Int(11),
+                Int(11),
+                Int(-1),
+                Int(-1),
+            ],
+        )
+        .unwrap();
+    ic_cls
+        .method(
+            "setState",
+            "(Lcom/google/androidgamesdk/gametextinput/State;)V",
+        )
+        .unwrap()
+        .call(Some(&ic), &[Object(state2)])
+        .unwrap();
+    ic_cls
+        .method("restartInput", "()V")
+        .unwrap()
+        .call(Some(&ic), &[])
+        .unwrap();
+    ic_cls
+        .method("setSoftKeyboardActive", "(ZI)V")
+        .unwrap()
+        .call(Some(&ic), &[Boolean(false), Int(0)])
+        .unwrap();
+
+    let cmds: Vec<TextBoxCommand> = handles.textbox_commands.lock().unwrap().drain(..).collect();
+    assert_eq!(
+        cmds,
+        vec![
+            TextBoxCommand::Show {
+                textbox_ptr: 0,
+                use_overlay: false,
+                initial_text: "seed".to_string(),
+                multiline: true,
+                manual_focus_release: false,
+                editable: true,
+            },
+            TextBoxCommand::LuaTextChanged("lua-updated".to_string()),
+            TextBoxCommand::Hide,
+        ]
+    );
+}

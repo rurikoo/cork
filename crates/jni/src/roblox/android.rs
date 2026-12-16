@@ -18,6 +18,23 @@ struct FileData {
     path: String,
 }
 
+fn string_to_utf8_bytes<'env>(env: &'env Env<'_>, this: &Object<'_>) -> Result<Value<'env>, Error> {
+    let text = this.clone().into_string()?.to_string_lossy()?;
+    let bytes: Vec<i8> = text.bytes().map(u8::cast_signed).collect();
+    Ok(Value::Array(env.new_primitive_array_from_slice(&bytes)?))
+}
+
+fn register_string_class(env: &Env<'_>) -> Result<(), Error> {
+    let cls = env.define_class("java/lang/String")?;
+    cls.register_method("getBytes", "(Ljava/lang/String;)[B", |env, this, _| {
+        string_to_utf8_bytes(env, this)
+    })?;
+    cls.register_method("getBytes", "()[B", |env, this, _| {
+        string_to_utf8_bytes(env, this)
+    })?;
+    Ok(())
+}
+
 fn register_file_class(env: &Env<'_>) -> Result<(), Error> {
     let cls = env.define_class("java/io/File")?;
     let cls_global = cls.to_global();
@@ -57,6 +74,7 @@ pub(super) fn register(env: &Env<'_>, cfg: &RobloxConfig) -> Result<AndroidHandl
     obj_cls.register_method("toString", "()Ljava/lang/String;", |env, _, _| {
         Ok(Value::String(env.new_string("java.lang.Object")?))
     })?;
+    register_string_class(env)?;
 
     let cl_cls = env.define_class("java/lang/ClassLoader")?;
     for method in ["loadClass", "findClass"] {
