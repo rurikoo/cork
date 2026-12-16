@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use usagi::{Class, Env, Error, GlobalRef, Value};
@@ -62,14 +64,34 @@ fn push_command(queue: &Arc<Mutex<VecDeque<TextBoxCommand>>>, cmd: TextBoxComman
     }
 }
 
+fn clear_textbox_hide_flag(textbox_ptr: i64, hide_offset: &AtomicUsize) {
+    let offset = hide_offset.load(Ordering::Acquire);
+    if offset > 0
+        && let Ok(base) = usize::try_from(textbox_ptr)
+        && base > 0
+    {
+        // SAFETY: Roblox calls showKeyboard synchronously with the live RBX::TextBox*
+        // right after setting its native-overlay hide byte to 1. Clearing it back to 0
+        // lets Roblox's OpenGL renderer draw live text and the caret directly.
+        let flag = ptr::with_exposed_provenance_mut::<u8>(base + offset);
+        unsafe {
+            if flag.read() == 1 {
+                flag.write(0);
+            }
+        }
+    }
+}
+
 fn handle_show_keyboard(
     queue: &Arc<Mutex<VecDeque<TextBoxCommand>>>,
+    hide_offset: &AtomicUsize,
     args: &[Value<'_>],
 ) -> Result<(), Error> {
     let textbox_ptr = match args.first() {
         Some(Value::Long(ptr)) => *ptr,
         _ => 0,
     };
+    clear_textbox_hide_flag(textbox_ptr, hide_offset);
     let use_overlay = match args.get(1) {
         Some(Value::Boolean(v)) => *v,
         _ => false,
@@ -272,19 +294,22 @@ pub(super) fn register_callbacks(
     gl_java_cls: &Class<'_>,
     helper_cls: &Class<'_>,
     textbox_commands: &Arc<Mutex<VecDeque<TextBoxCommand>>>,
+    textbox_hide_offset: &Arc<AtomicUsize>,
 ) -> Result<(), Error> {
     let q = Arc::clone(textbox_commands);
+    let hide = Arc::clone(textbox_hide_offset);
     helper_cls.register_method(
         "gameActivity_showKeyboard",
         SHOW_KEYBOARD_SIG,
         move |_, _, args| {
-            handle_show_keyboard(&q, args)?;
+            handle_show_keyboard(&q, &hide, args)?;
             Ok(Value::Void)
         },
     )?;
     let q = Arc::clone(textbox_commands);
+    let hide = Arc::clone(textbox_hide_offset);
     gl_java_cls.register_static_method("showKeyboard", SHOW_KEYBOARD_SIG, move |_, args| {
-        handle_show_keyboard(&q, args)?;
+        handle_show_keyboard(&q, &hide, args)?;
         Ok(Value::Void)
     })?;
 

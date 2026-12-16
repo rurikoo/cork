@@ -7,6 +7,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use usagi::{Error, GlobalRef, Vm};
@@ -58,6 +59,7 @@ pub struct RobloxHandles {
     pub init_params: GlobalRef,
     pub bootstrap_requested: Arc<Mutex<bool>>,
     pub textbox_commands: Arc<Mutex<VecDeque<TextBoxCommand>>>,
+    pub textbox_hide_offset: Arc<AtomicUsize>,
 }
 
 /// register baseline roblox jni classes and allocate host objects
@@ -65,6 +67,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
     let env = vm.env()?;
     let bootstrap_requested = Arc::new(Mutex::new(false));
     let textbox_commands = Arc::new(Mutex::new(VecDeque::new()));
+    let textbox_hide_offset = Arc::new(AtomicUsize::new(0));
 
     let android = android::register(&env, cfg)?;
     let params = params::register(&env, cfg)?;
@@ -75,6 +78,7 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         &params,
         Arc::clone(&bootstrap_requested),
         &textbox_commands,
+        &textbox_hide_offset,
     )?;
 
     Ok(RobloxHandles {
@@ -92,5 +96,6 @@ pub fn setup_roblox_jni(vm: &Vm, cfg: &RobloxConfig) -> Result<RobloxHandles, Er
         init_params: params.init,
         bootstrap_requested,
         textbox_commands,
+        textbox_hide_offset,
     })
 }

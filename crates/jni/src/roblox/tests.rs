@@ -573,3 +573,36 @@ fn game_text_input_state_and_input_connection_emit_textbox_commands() {
         ]
     );
 }
+
+#[test]
+fn show_keyboard_clears_textbox_native_overlay_hide_flag() {
+    use std::sync::atomic::Ordering;
+    use usagi::Value::{Boolean, Long, Null};
+
+    let vm = JniVm::new().expect("usagi VM init");
+    let cfg = test_config(Arc::new(WindowMetrics::headless_default()));
+    let handles = setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
+    handles.textbox_hide_offset.store(16, Ordering::Release);
+
+    let env = vm.env().expect("env");
+    let helper = handles.native_helper.as_object(&env).unwrap();
+    let h_cls = env
+        .find_class("com/roblox/client/startup/NativeHelper")
+        .unwrap();
+    let show = h_cls
+        .method(
+            "gameActivity_showKeyboard",
+            "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V",
+        )
+        .unwrap();
+
+    let mut fake_textbox = [0xAAu8; 32];
+    fake_textbox[16] = 1;
+    let ptr = fake_textbox.as_mut_ptr().expose_provenance() as i64;
+    show.call(Some(&helper), &[Long(ptr), Boolean(true), Null, Null])
+        .unwrap();
+
+    assert_eq!(fake_textbox[16], 0);
+    assert_eq!(fake_textbox[15], 0xAA);
+    assert_eq!(fake_textbox[17], 0xAA);
+}
