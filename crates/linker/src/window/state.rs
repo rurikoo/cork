@@ -19,6 +19,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::WindowEvent;
+use super::input::InputState;
 
 pub(super) const APP_ID: &str = "owo.cork.shell";
 
@@ -96,6 +97,7 @@ pub(super) struct WaylandState {
 
     pub(super) metrics: Arc<WindowMetrics>,
     pub(super) events: Vec<WindowEvent>,
+    pub(super) input: InputState,
 }
 
 impl WaylandState {
@@ -128,6 +130,7 @@ impl WaylandState {
             pending_activated: false,
             metrics: Arc::new(WindowMetrics::new(w, h, 1.0)),
             events: Vec::new(),
+            input: InputState::new(),
         }
     }
 

@@ -1,10 +1,16 @@
 #![allow(unsafe_code)]
 
 mod event_loop;
+mod input;
+mod input_state;
+#[cfg(test)]
+mod input_tests;
+mod keymap;
 mod lifecycle;
 mod startup;
 #[cfg(test)]
 mod tests;
+mod textbox;
 
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -239,9 +245,11 @@ fn run_startup_sequence(
     };
 
     if let Some(window) = window {
+        let mut input = input::InputBridge::resolve(&env, loader, lib_idx, debug);
         event_loop::run_windowed_loop(
             window,
             &mut activity.lifecycle,
+            &mut input,
             handles,
             run_secs,
             debug,

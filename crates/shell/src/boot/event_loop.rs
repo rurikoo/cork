@@ -7,6 +7,7 @@ use jni::roblox::RobloxHandles;
 use linker::window::{WaylandWindow, WindowEvent};
 
 use super::DEFAULT_HEADLESS_RUN_SECS;
+use super::input::InputBridge;
 use super::lifecycle::GameActivityLifecycle;
 
 const WAYLAND_LOOPER_IDENT: c_int = 1001;
@@ -64,6 +65,7 @@ fn loop_timing(run_secs: Option<u64>) -> Result<(Instant, Option<Instant>, Durat
 pub(super) fn run_windowed_loop(
     window: &mut WaylandWindow,
     lifecycle: &mut GameActivityLifecycle,
+    input: &mut InputBridge<'_, '_>,
     handles: &RobloxHandles,
     run_secs: Option<u64>,
     debug: bool,
@@ -80,16 +82,23 @@ pub(super) fn run_windowed_loop(
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
-        for event in window.dispatch_pending().map_err(|e| anyhow!("{e}"))? {
+        input.drain_textbox_commands(&handles.textbox_commands);
+        let mut events = window.dispatch_pending().map_err(|e| anyhow!("{e}"))?;
+        events.extend(window.tick_repeat(Instant::now()));
+        for event in &events {
             match event {
                 WindowEvent::Resized { width, height, .. } => {
-                    lifecycle.on_resize(width, height);
+                    lifecycle.on_resize(*width, *height);
                 }
                 WindowEvent::FocusChanged(focused) => {
-                    lifecycle.on_focus_changed(focused);
+                    lifecycle.on_focus_changed(*focused);
+                    input.handle_event(event);
                 }
                 WindowEvent::CloseRequested => {
                     close_requested = true;
+                }
+                _ => {
+                    input.handle_event(event);
                 }
             }
         }
@@ -103,6 +112,11 @@ pub(super) fn run_windowed_loop(
                 sent_init = true;
             }
         }
+        if sent_init {
+            let locked = input.poll_pointer_locked();
+            window.set_pointer_locked(locked);
+        }
+        window.set_text_input_active(input.is_text_input_active());
         if let Err(err) = window.flush() {
             eprintln!("[window] {err}");
             disconnected = true;
@@ -111,7 +125,9 @@ pub(super) fn run_windowed_loop(
         let Some(read_guard) = window.prepare_read() else {
             continue;
         };
-        let timeout_ms = next_poll_timeout_ms(started, deadline, fallback, sent_init);
+        let repeat_timeout = window.next_repeat_timeout(Instant::now());
+        let timeout_ms =
+            next_poll_timeout_ms(started, deadline, fallback, sent_init, repeat_timeout);
         wl_ready.store(false, Ordering::Release);
         linker::shims::poll_thread_looper(timeout_ms);
         if wl_ready.load(Ordering::Acquire) {
@@ -183,6 +199,7 @@ fn next_poll_timeout_ms(
     deadline: Option<Instant>,
     fallback: Duration,
     sent_init: bool,
+    repeat_timeout: Option<Duration>,
 ) -> i32 {
     let now = Instant::now();
     let mut cap = Duration::from_millis(50);
@@ -192,6 +209,9 @@ fn next_poll_timeout_ms(
     }
     if let Some(dl) = deadline {
         cap = cap.min(dl.saturating_duration_since(now));
+    }
+    if let Some(rep) = repeat_timeout {
+        cap = cap.min(rep);
     }
     (cap.as_millis().min(50) as i32).max(1)
 }

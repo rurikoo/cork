@@ -1,16 +1,27 @@
 mod dispatch;
+mod events;
+mod input;
+mod input_dispatch;
 mod native;
+mod repeat;
 mod state;
+#[cfg(test)]
+mod tests;
+mod xkb;
+mod xkb_fallback;
 
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use jni::WindowMetrics;
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_egl::WlEglSurface;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+
+pub use events::{KeyModifiers, MouseButton, WindowEvent};
 
 #[cfg(test)]
 pub(crate) use native::test_lock;
@@ -21,17 +32,6 @@ pub use native::{
 };
 use native::{deactivate_native_window, set_active_window};
 use state::{APP_ID, WaylandState};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WindowEvent {
-    Resized {
-        width: i32,
-        height: i32,
-        dpi_scale: f32,
-    },
-    FocusChanged(bool),
-    CloseRequested,
-}
 
 /// wayland toplevel window using `xdg_toplevel` and `wl_egl_window`
 pub struct WaylandWindow {
@@ -49,6 +49,7 @@ impl Drop for WaylandWindow {
         }
         // wayland-egl requires destroying wl_egl_window before wl_surface
         self.state.egl_surface = None;
+        self.state.input.destroy();
         if let Some(deco) = self.state.decoration.take() {
             deco.destroy();
         }
@@ -195,6 +196,27 @@ impl WaylandWindow {
             Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(err) => Err(format!("Wayland read failed: {err}")),
         }
+    }
+
+    pub fn set_pointer_locked(&mut self, locked: bool) {
+        let qh = self.event_queue.handle();
+        let surface = self.state.wl_surface.as_ref();
+        self.state.input.set_pointer_locked(locked, surface, &qh);
+        let _ = self.conn.flush();
+    }
+
+    pub fn set_text_input_active(&mut self, active: bool) {
+        let qh = self.event_queue.handle();
+        self.state.input.set_text_input_active(active, &qh);
+        let _ = self.conn.flush();
+    }
+
+    pub fn next_repeat_timeout(&self, now: Instant) -> Option<Duration> {
+        self.state.input.repeat.next_timeout(now)
+    }
+
+    pub fn tick_repeat(&mut self, now: Instant) -> Vec<WindowEvent> {
+        self.state.input.tick_repeat(now)
     }
 
     pub fn activate(&mut self) {

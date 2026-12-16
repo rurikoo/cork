@@ -62,6 +62,7 @@
             pkgs.graphene
             pkgs.gtk4
             pkgs.wayland
+            pkgs.libxkbcommon
             pkgs.libglvnd
           ];
 
@@ -81,6 +82,7 @@
                   lib.makeLibraryPath [
                     pkgs.libglvnd
                     pkgs.wayland
+                    pkgs.libxkbcommon
                   ]
                 }" "$out/bin/cork"
               '';
@@ -161,6 +163,7 @@
               LD_LIBRARY_PATH = lib.makeLibraryPath [
                 pkgs.libglvnd
                 pkgs.wayland
+                pkgs.libxkbcommon
               ];
             }
             // lib.optionalAttrs useMold {

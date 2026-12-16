@@ -3,16 +3,18 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
-    self, ZxdgToplevelDecorationV1,
-};
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -22,9 +24,14 @@ use super::state::{ConfigureState, OutputEntry, WaylandState};
 
 delegate_noop!(WaylandState: ignore WlCompositor);
 delegate_noop!(WaylandState: ignore ZxdgDecorationManagerV1);
+delegate_noop!(WaylandState: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
 delegate_noop!(WaylandState: ignore WpViewport);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(WaylandState: ignore WpCursorShapeManagerV1);
+delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
+delegate_noop!(WaylandState: ignore ZwpPointerConstraintsV1);
+delegate_noop!(WaylandState: ignore ZwpTextInputManagerV3);
 
 impl Dispatch<WlRegistry, ()> for WaylandState {
     fn event(
@@ -42,38 +49,48 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 version,
             } => match interface.as_str() {
                 "wl_compositor" if state.compositor.is_none() => {
-                    state.compositor =
-                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "xdg_wm_base" if state.wm_base.is_none() => {
-                    state.wm_base =
-                        Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "wl_output" => {
-                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
+                    let output = registry.bind(name, version.min(4), qh, name);
                     state.outputs.insert(name, OutputEntry { output, scale: 1 });
                 }
                 "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
-                    state.decoration_manager =
-                        Some(registry.bind::<ZxdgDecorationManagerV1, _, _>(
-                            name,
-                            version.min(1),
-                            qh,
-                            (),
-                        ));
+                    state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_viewporter" if state.viewporter.is_none() => {
-                    state.viewporter =
-                        Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_fractional_scale_manager_v1" if state.fractional_scale_manager.is_none() => {
                     state.fractional_scale_manager =
-                        Some(registry.bind::<WpFractionalScaleManagerV1, _, _>(
-                            name,
-                            version.min(1),
-                            qh,
-                            (),
-                        ));
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_seat" if state.input.seat.is_none() => {
+                    state.input.seat = Some(registry.bind(name, version.min(9), qh, ()));
+                    state.input.ensure_text_input(qh);
+                }
+                "wp_cursor_shape_manager_v1" if state.input.cursor_shape_manager.is_none() => {
+                    state.input.cursor_shape_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                    state.input.ensure_cursor_shape_device(qh);
+                }
+                "zwp_relative_pointer_manager_v1"
+                    if state.input.relative_pointer_manager.is_none() =>
+                {
+                    state.input.relative_pointer_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_pointer_constraints_v1" if state.input.pointer_constraints.is_none() => {
+                    state.input.pointer_constraints =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_text_input_manager_v3" if state.input.text_input_manager.is_none() => {
+                    state.input.text_input_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                    state.input.ensure_text_input(qh);
                 }
                 _ => {}
             },
@@ -192,6 +209,9 @@ impl Dispatch<XdgSurface, ()> for WaylandState {
                         state.configure_state = ConfigureState::Configured {
                             focused: state.pending_activated,
                         };
+                        if !state.pending_activated {
+                            state.input.stop_repeat();
+                        }
                         state
                             .events
                             .push(WindowEvent::FocusChanged(state.pending_activated));
@@ -238,18 +258,6 @@ impl Dispatch<XdgToplevel, ()> for WaylandState {
             }
             _ => {}
         }
-    }
-}
-
-impl Dispatch<ZxdgToplevelDecorationV1, ()> for WaylandState {
-    fn event(
-        _state: &mut Self,
-        _deco: &ZxdgToplevelDecorationV1,
-        _event: zxdg_toplevel_decoration_v1::Event,
-        (): &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
     }
 }
 
