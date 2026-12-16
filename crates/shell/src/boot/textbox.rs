@@ -7,7 +7,8 @@ use super::keymap::{
 };
 
 #[derive(Debug)]
-pub(super) struct ActiveTextBox {
+struct ActiveTextBox {
+    generation: u64,
     textbox_ptr: i64,
     text: String,
     cursor_byte: usize,
@@ -37,7 +38,7 @@ impl ActiveTextBox {
         });
     }
 
-    pub(super) fn insert_str(&mut self, s: &str, out: &mut Vec<InputAction>) {
+    fn insert_str(&mut self, s: &str, out: &mut Vec<InputAction>) {
         if !self.editable || s.is_empty() {
             return;
         }
@@ -48,7 +49,7 @@ impl ActiveTextBox {
     }
 
     /// handle a pressed key; returns `true` when the textbox should deactivate
-    pub(super) fn on_key_press(
+    fn on_key_press(
         &mut self,
         scancode: u32,
         text: Option<&str>,
@@ -116,15 +117,37 @@ impl ActiveTextBox {
 }
 
 #[derive(Debug, Default)]
-pub(super) enum TextBoxSession {
-    #[default]
-    Inactive,
-    Active(ActiveTextBox),
+pub(super) struct TextBoxSession {
+    next_generation: u64,
+    active: Option<ActiveTextBox>,
 }
 
 impl TextBoxSession {
+    pub(super) fn session_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|tb| tb.generation)
+    }
+
     pub(super) fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_))
+        self.active.is_some()
+    }
+
+    pub(super) fn insert_str(&mut self, s: &str, out: &mut Vec<InputAction>) {
+        if let Some(tb) = &mut self.active {
+            tb.insert_str(s, out);
+        }
+    }
+
+    pub(super) fn on_key_press(
+        &mut self,
+        scancode: u32,
+        text: Option<&str>,
+        out: &mut Vec<InputAction>,
+    ) {
+        if let Some(tb) = &mut self.active
+            && tb.on_key_press(scancode, text, out)
+        {
+            self.active = None;
+        }
     }
 
     pub(super) fn apply(&mut self, cmd: TextBoxCommand) {
@@ -137,8 +160,10 @@ impl TextBoxSession {
                 manual_focus_release,
                 editable,
             } => {
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
                 let cursor_byte = initial_text.len();
-                *self = Self::Active(ActiveTextBox {
+                self.active = Some(ActiveTextBox {
+                    generation: self.next_generation,
                     textbox_ptr,
                     text: initial_text,
                     cursor_byte,
@@ -147,9 +172,9 @@ impl TextBoxSession {
                     editable,
                 });
             }
-            TextBoxCommand::Hide => *self = Self::Inactive,
+            TextBoxCommand::Hide => self.active = None,
             TextBoxCommand::LuaTextChanged(new_text) => {
-                if let Self::Active(tb) = self {
+                if let Some(tb) = &mut self.active {
                     tb.text = new_text;
                     tb.cursor_byte = tb
                         .text

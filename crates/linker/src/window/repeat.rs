@@ -15,7 +15,6 @@ pub(crate) enum KeyRepeatState {
     Repeating {
         scancode: u32,
         next_fire: Instant,
-        interval: Duration,
     },
 }
 
@@ -68,6 +67,10 @@ impl KeyRepeatState {
                 Self::WaitingDelay {
                     scancode,
                     next_fire,
+                }
+                | Self::Repeating {
+                    scancode,
+                    next_fire,
                 } => {
                     if now < next_fire {
                         break;
@@ -76,22 +79,6 @@ impl KeyRepeatState {
                     *self = Self::Repeating {
                         scancode,
                         next_fire: next_fire + interval,
-                        interval,
-                    };
-                }
-                Self::Repeating {
-                    scancode,
-                    next_fire,
-                    interval: cur_interval,
-                } => {
-                    if now < next_fire {
-                        break;
-                    }
-                    fired.push(scancode);
-                    *self = Self::Repeating {
-                        scancode,
-                        next_fire: next_fire + cur_interval,
-                        interval: cur_interval,
                     };
                 }
             }

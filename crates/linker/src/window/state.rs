@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jni::WindowMetrics;
-use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
@@ -81,6 +82,7 @@ pub(super) struct WaylandState {
     pub(super) decoration_manager: Option<ZxdgDecorationManagerV1>,
     pub(super) wm_base: Option<XdgWmBase>,
     pub(super) compositor: Option<WlCompositor>,
+    pub(super) shm: Option<WlShm>,
     pub(super) outputs: HashMap<u32, OutputEntry>,
     pub(super) entered_outputs: Vec<ObjectId>,
 
@@ -117,6 +119,7 @@ impl WaylandState {
             decoration_manager: None,
             wm_base: None,
             compositor: None,
+            shm: None,
             outputs: HashMap::new(),
             entered_outputs: Vec::new(),
             logical_width: w,
@@ -136,6 +139,17 @@ impl WaylandState {
 
     pub(super) fn is_configured(&self) -> bool {
         matches!(self.configure_state, ConfigureState::Configured { .. })
+    }
+
+    pub(super) fn is_main_surface(&self, surface: &WlSurface) -> bool {
+        self.wl_surface
+            .as_ref()
+            .is_some_and(|s| s.id() == surface.id())
+    }
+
+    pub(super) fn apply_cursor_visibility(&mut self, qh: &QueueHandle<Self>) {
+        self.input
+            .apply_cursor_visibility(self.compositor.as_ref(), self.shm.as_ref(), qh);
     }
 
     fn effective_scale_mode(&self) -> ScaleMode {

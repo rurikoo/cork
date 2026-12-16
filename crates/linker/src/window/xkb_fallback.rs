@@ -1,3 +1,5 @@
+use std::ffi::{c_char, c_int};
+
 use super::KeyModifiers;
 
 pub(crate) fn is_modifier_scancode(scancode: u32) -> bool {
@@ -61,6 +63,29 @@ pub(crate) fn filter_control_chars(input: &str) -> Option<String> {
         .filter(|&c| c > '\x1f' && c != '\x7f')
         .collect();
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub(super) fn read_xkb_utf8(
+    mut read_fn: impl FnMut(*mut c_char, usize) -> c_int,
+) -> Option<String> {
+    let mut stack_buf = [0u8; 64];
+    let n = read_fn(stack_buf.as_mut_ptr().cast(), stack_buf.len());
+    if n <= 0 {
+        return None;
+    }
+    let len = n.unsigned_abs() as usize;
+    let raw = if len < stack_buf.len() {
+        std::str::from_utf8(&stack_buf[..len]).ok()?.to_owned()
+    } else {
+        let mut heap_buf = vec![0u8; len + 1];
+        let n2 = read_fn(heap_buf.as_mut_ptr().cast(), heap_buf.len());
+        if n2 <= 0 {
+            return None;
+        }
+        let len2 = (n2.unsigned_abs() as usize).min(heap_buf.len());
+        std::str::from_utf8(&heap_buf[..len2]).ok()?.to_owned()
+    };
+    filter_control_chars(&raw)
 }
 
 pub(crate) fn fallback_translate(scancode: u32, mods: KeyModifiers) -> (u32, Option<String>) {

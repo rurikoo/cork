@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 
 use super::KeyModifiers;
-use super::xkb_fallback::{FallbackMods, fallback_translate, filter_control_chars};
+use super::xkb_compose::{ComposeFns, ComposeOutcome, XkbCompose};
+use super::xkb_fallback::{FallbackMods, fallback_translate, is_modifier_scancode, read_xkb_utf8};
 
 const XKB_CONTEXT_NO_FLAGS: u32 = 0;
 const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
@@ -14,7 +15,7 @@ const XKB_KEYMAP_COMPILE_NO_FLAGS: u32 = 0;
 const XKB_STATE_MODS_EFFECTIVE: u32 = 1 << 3;
 
 #[repr(C)]
-struct XkbContext {
+pub(super) struct XkbContext {
     _opaque: [u8; 0],
 }
 
@@ -28,35 +29,24 @@ struct XkbStateRaw {
     _opaque: [u8; 0],
 }
 
-type ContextNewFn = unsafe extern "C" fn(u32) -> *mut XkbContext;
-type ContextUnrefFn = unsafe extern "C" fn(*mut XkbContext);
-type KeymapNewFromBufferFn =
-    unsafe extern "C" fn(*mut XkbContext, *const c_char, usize, u32, u32) -> *mut XkbKeymap;
-type KeymapUnrefFn = unsafe extern "C" fn(*mut XkbKeymap);
-type StateNewFn = unsafe extern "C" fn(*mut XkbKeymap) -> *mut XkbStateRaw;
-type StateUnrefFn = unsafe extern "C" fn(*mut XkbStateRaw);
-type StateUpdateMaskFn =
-    unsafe extern "C" fn(*mut XkbStateRaw, u32, u32, u32, u32, u32, u32) -> u32;
-type StateModNameIsActiveFn = unsafe extern "C" fn(*mut XkbStateRaw, *const c_char, u32) -> c_int;
-type StateKeyGetOneSymFn = unsafe extern "C" fn(*mut XkbStateRaw, u32) -> u32;
-type StateKeyGetUtf8Fn = unsafe extern "C" fn(*mut XkbStateRaw, u32, *mut c_char, usize) -> c_int;
-
 struct XkbFns {
-    context_new: ContextNewFn,
-    context_unref: ContextUnrefFn,
-    keymap_new_from_buffer: KeymapNewFromBufferFn,
-    keymap_unref: KeymapUnrefFn,
-    state_new: StateNewFn,
-    state_unref: StateUnrefFn,
-    state_update_mask: StateUpdateMaskFn,
-    state_mod_name_is_active: StateModNameIsActiveFn,
-    state_key_get_one_sym: StateKeyGetOneSymFn,
-    state_key_get_utf8: StateKeyGetUtf8Fn,
+    context_new: unsafe extern "C" fn(u32) -> *mut XkbContext,
+    context_unref: unsafe extern "C" fn(*mut XkbContext),
+    keymap_new_from_buffer:
+        unsafe extern "C" fn(*mut XkbContext, *const c_char, usize, u32, u32) -> *mut XkbKeymap,
+    keymap_unref: unsafe extern "C" fn(*mut XkbKeymap),
+    state_new: unsafe extern "C" fn(*mut XkbKeymap) -> *mut XkbStateRaw,
+    state_unref: unsafe extern "C" fn(*mut XkbStateRaw),
+    state_update_mask: unsafe extern "C" fn(*mut XkbStateRaw, u32, u32, u32, u32, u32, u32) -> u32,
+    state_mod_name_is_active: unsafe extern "C" fn(*mut XkbStateRaw, *const c_char, u32) -> c_int,
+    state_key_get_one_sym: unsafe extern "C" fn(*mut XkbStateRaw, u32) -> u32,
+    state_key_get_utf8: unsafe extern "C" fn(*mut XkbStateRaw, u32, *mut c_char, usize) -> c_int,
+    compose: Option<ComposeFns>,
 }
 
 static XKB_FNS: OnceLock<Option<XkbFns>> = OnceLock::new();
 
-fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+pub(super) fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
     let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if ptr.is_null() {
         return None;
@@ -88,6 +78,7 @@ fn xkb_fns() -> Option<&'static XkbFns> {
                     state_mod_name_is_active: load_sym(handle, c"xkb_state_mod_name_is_active")?,
                     state_key_get_one_sym: load_sym(handle, c"xkb_state_key_get_one_sym")?,
                     state_key_get_utf8: load_sym(handle, c"xkb_state_key_get_utf8")?,
+                    compose: ComposeFns::load(handle),
                 })
             })();
             if fns.is_none() {
@@ -107,6 +98,7 @@ pub(crate) struct XkbState {
     ctx: *mut XkbContext,
     keymap: *mut XkbKeymap,
     state: *mut XkbStateRaw,
+    compose: XkbCompose,
     modifiers: KeyModifiers,
     fallback_mods: FallbackMods,
 }
@@ -123,9 +115,15 @@ impl XkbState {
             ctx: ptr::null_mut(),
             keymap: ptr::null_mut(),
             state: ptr::null_mut(),
+            compose: XkbCompose::new(),
             modifiers: KeyModifiers::default(),
             fallback_mods: FallbackMods::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compose_loaded(&self) -> bool {
+        self.compose.is_loaded()
     }
 
     pub(crate) fn modifiers(&self) -> KeyModifiers {
@@ -149,6 +147,7 @@ impl XkbState {
     }
 
     pub(crate) fn load_keymap_fd(&mut self, fd: OwnedFd, size: u32, format: KeymapFormat) {
+        self.reset_compose();
         if format != KeymapFormat::XkbV1 || size == 0 {
             self.clear_keymap();
             return;
@@ -162,41 +161,22 @@ impl XkbState {
                 return;
             }
         }
+        self.compose.ensure_init(fns.compose.as_ref(), self.ctx);
         let map_len = size as usize;
         let raw_fd = fd.as_raw_fd();
-        let mut mapped = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                map_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                raw_fd,
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            mapped = unsafe {
-                libc::mmap(
-                    ptr::null_mut(),
-                    map_len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    raw_fd,
-                    0,
-                )
-            };
-        }
-        if mapped == libc::MAP_FAILED {
-            drop(fd);
-            return;
-        }
+        let mapped = [libc::MAP_PRIVATE, libc::MAP_SHARED]
+            .into_iter()
+            .map(|flags| unsafe {
+                libc::mmap(ptr::null_mut(), map_len, libc::PROT_READ, flags, raw_fd, 0)
+            })
+            .find(|&p| p != libc::MAP_FAILED);
         drop(fd);
+        let Some(mapped) = mapped else {
+            return;
+        };
 
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), map_len) };
-        let mut text_len = bytes.len();
-        while text_len > 0 && bytes[text_len - 1] == 0 {
-            text_len -= 1;
-        }
+        let text_len = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
 
         let keymap = unsafe {
             (fns.keymap_new_from_buffer)(
@@ -264,62 +244,58 @@ impl XkbState {
         }
     }
 
-    pub(crate) fn translate_key(&self, evdev_scancode: u32) -> (u32, Option<String>) {
+    pub(crate) fn sync_fallback_modifiers_from_enter(&mut self, keys_bytes: &[u8]) {
+        self.clear_fallback_modifiers();
+        for &chunk in keys_bytes.as_chunks::<4>().0 {
+            self.update_fallback_modifier(u32::from_ne_bytes(chunk), true);
+        }
+    }
+
+    pub(crate) fn reset_compose(&mut self) {
+        self.compose
+            .reset(xkb_fns().and_then(|f| f.compose.as_ref()));
+    }
+
+    pub(crate) fn translate_key_press(&mut self, evdev_scancode: u32) -> (u32, Option<String>) {
         if !self.state.is_null()
             && let Some(fns) = xkb_fns()
         {
             let keycode = evdev_scancode.saturating_add(8);
             let keysym = unsafe { (fns.state_key_get_one_sym)(self.state, keycode) };
-            let text = self.xkb_utf8(fns, keycode);
+            if keysym != 0 && !is_modifier_scancode(evdev_scancode) {
+                match self.compose.feed(fns.compose.as_ref(), keysym) {
+                    ComposeOutcome::Consumed(text) => return (keysym, text),
+                    ComposeOutcome::Nothing => {}
+                }
+            }
+            let text = read_xkb_utf8(|buf, len| unsafe {
+                (fns.state_key_get_utf8)(self.state, keycode, buf, len)
+            });
             return (keysym, text);
         }
         fallback_translate(evdev_scancode, self.modifiers)
     }
 
-    fn xkb_utf8(&self, fns: &XkbFns, keycode: u32) -> Option<String> {
-        let mut stack_buf = [0u8; 64];
-        let n = unsafe {
-            (fns.state_key_get_utf8)(
-                self.state,
-                keycode,
-                stack_buf.as_mut_ptr().cast(),
-                stack_buf.len(),
-            )
-        };
-        if n <= 0 {
-            return None;
+    pub(crate) fn translate_key_release(&self, evdev_scancode: u32) -> u32 {
+        if !self.state.is_null()
+            && let Some(fns) = xkb_fns()
+        {
+            let keycode = evdev_scancode.saturating_add(8);
+            return unsafe { (fns.state_key_get_one_sym)(self.state, keycode) };
         }
-        let len = n.unsigned_abs() as usize;
-        let raw = if len < stack_buf.len() {
-            std::str::from_utf8(&stack_buf[..len]).ok()?.to_owned()
-        } else {
-            let mut heap_buf = vec![0u8; len + 1];
-            let n2 = unsafe {
-                (fns.state_key_get_utf8)(
-                    self.state,
-                    keycode,
-                    heap_buf.as_mut_ptr().cast(),
-                    heap_buf.len(),
-                )
-            };
-            if n2 <= 0 {
-                return None;
-            }
-            let len2 = (n2.unsigned_abs() as usize).min(heap_buf.len());
-            std::str::from_utf8(&heap_buf[..len2]).ok()?.to_owned()
-        };
-        filter_control_chars(&raw)
+        fallback_translate(evdev_scancode, self.modifiers).0
     }
 }
 
 impl Drop for XkbState {
     fn drop(&mut self) {
         self.clear_keymap();
-        if !self.ctx.is_null()
-            && let Some(fns) = xkb_fns()
-        {
-            unsafe { (fns.context_unref)(self.ctx) };
-            self.ctx = ptr::null_mut();
+        if let Some(fns) = xkb_fns() {
+            self.compose.destroy(fns.compose.as_ref());
+            if !self.ctx.is_null() {
+                unsafe { (fns.context_unref)(self.ctx) };
+                self.ctx = ptr::null_mut();
+            }
         }
     }
 }

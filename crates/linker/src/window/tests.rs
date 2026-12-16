@@ -1,14 +1,21 @@
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Proxy};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 
-use super::input::{
-    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, InputState, PendingPointerFrame,
-    map_linux_button,
+use super::input::InputState;
+use super::pointer::{
+    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, PendingPointerFrame, map_linux_button,
 };
 use super::repeat::KeyRepeatState;
+use super::state::WaylandState;
 use super::xkb::{XkbState, is_libxkbcommon_loaded};
 use super::xkb_fallback::{filter_control_chars, is_modifier_scancode};
 use super::{KeyModifiers, MouseButton, WindowEvent};
@@ -17,22 +24,40 @@ use super::{KeyModifiers, MouseButton, WindowEvent};
 fn xkb_fallback_translates_normal_shifted_and_control_keys() {
     let mut xkb = XkbState::new();
 
-    assert_eq!(xkb.translate_key(30), ('a' as u32, Some("a".to_string())));
-    assert_eq!(xkb.translate_key(2), ('1' as u32, Some("1".to_string())));
-    assert_eq!(xkb.translate_key(57), (' ' as u32, Some(" ".to_string())));
+    assert_eq!(
+        xkb.translate_key_press(30),
+        ('a' as u32, Some("a".to_string()))
+    );
+    assert_eq!(
+        xkb.translate_key_press(2),
+        ('1' as u32, Some("1".to_string()))
+    );
+    assert_eq!(
+        xkb.translate_key_press(57),
+        (' ' as u32, Some(" ".to_string()))
+    );
 
     // enter, backspace, tab, escape produce keysyms with no text
-    assert_eq!(xkb.translate_key(28), (0xff0d, None));
-    assert_eq!(xkb.translate_key(14), (0xff08, None));
-    assert_eq!(xkb.translate_key(15), (0xff09, None));
-    assert_eq!(xkb.translate_key(1), (0xff1b, None));
+    assert_eq!(xkb.translate_key_press(28), (0xff0d, None));
+    assert_eq!(xkb.translate_key_press(14), (0xff08, None));
+    assert_eq!(xkb.translate_key_press(15), (0xff09, None));
+    assert_eq!(xkb.translate_key_press(1), (0xff1b, None));
 
     // shift transforms printable output
     xkb.update_fallback_modifier(42, true);
     assert!(xkb.modifiers().shift);
-    assert_eq!(xkb.translate_key(30), ('A' as u32, Some("A".to_string())));
-    assert_eq!(xkb.translate_key(2), ('!' as u32, Some("!".to_string())));
-    assert_eq!(xkb.translate_key(53), ('?' as u32, Some("?".to_string())));
+    assert_eq!(
+        xkb.translate_key_press(30),
+        ('A' as u32, Some("A".to_string()))
+    );
+    assert_eq!(
+        xkb.translate_key_press(2),
+        ('!' as u32, Some("!".to_string()))
+    );
+    assert_eq!(
+        xkb.translate_key_press(53),
+        ('?' as u32, Some("?".to_string()))
+    );
 
     // holding both shifts keeps shift active until both release
     xkb.update_fallback_modifier(54, true);
@@ -44,7 +69,8 @@ fn xkb_fallback_translates_normal_shifted_and_control_keys() {
     // ctrl suppresses text output (e.g. Ctrl+C)
     xkb.update_fallback_modifier(29, true);
     assert!(xkb.modifiers().ctrl);
-    assert_eq!(xkb.translate_key(46), ('c' as u32, None));
+    assert_eq!(xkb.translate_key_press(46), ('c' as u32, None));
+    assert_eq!(xkb.translate_key_release(46), 'c' as u32);
 
     xkb.clear_fallback_modifiers();
     assert_eq!(xkb.modifiers(), KeyModifiers::default());
@@ -103,13 +129,94 @@ fn xkb_dynamic_load_and_keymap_fd_when_available() {
 
     let mut xkb = XkbState::new();
     xkb.load_keymap_fd(fd, keymap.len() as u32, KeymapFormat::XkbV1);
-    assert_eq!(xkb.translate_key(30), (0x00e9, Some("é".to_string())));
-    assert_eq!(xkb.translate_key(28), (0xff0d, None));
+    assert_eq!(xkb.translate_key_press(30), (0x00e9, Some("é".to_string())));
+    assert_eq!(xkb.translate_key_press(28), (0xff0d, None));
 
     // Shift bit is 1 << 0 in standard XKB core modifier mask
     xkb.update_modifiers(1, 0, 0, 0);
     assert!(xkb.modifiers().shift);
-    assert_eq!(xkb.translate_key(30), (0x00c9, Some("É".to_string())));
+    assert_eq!(xkb.translate_key_press(30), (0x00c9, Some("É".to_string())));
+}
+
+#[test]
+fn xkb_compose_dead_key_and_reset_when_available() {
+    if !is_libxkbcommon_loaded() {
+        return;
+    }
+    let keymap = concat!(
+        "xkb_keymap {\n",
+        "  xkb_keycodes { <AE12> = 21; <AD03> = 26; };\n",
+        "  xkb_types {\n",
+        "    type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; };\n",
+        "  };\n",
+        "  xkb_compatibility { interpret Any + AnyOf(all) { action = NoAction(); }; };\n",
+        "  xkb_symbols {\n",
+        "    key <AE12> { [ dead_acute ] };\n",
+        "    key <AD03> { [ e ] };\n",
+        "  };\n",
+        "};\n\0",
+    );
+
+    let raw_fd =
+        unsafe { libc::memfd_create(c"cork-xkb-compose-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(raw_fd >= 0);
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    file.write_all(keymap.as_bytes()).unwrap();
+    let fd: OwnedFd = file.into();
+
+    let mut xkb = XkbState::new();
+    xkb.load_keymap_fd(fd, keymap.len() as u32, KeymapFormat::XkbV1);
+    if !xkb.is_compose_loaded() {
+        return;
+    }
+
+    // dead_acute starts compose (no text), release does not advance compose, then 'e' yields "é"
+    assert_eq!(xkb.translate_key_press(13), (0xfe51, None));
+    assert_eq!(xkb.translate_key_release(13), 0xfe51);
+    assert_eq!(
+        xkb.translate_key_press(18),
+        ('e' as u32, Some("é".to_string()))
+    );
+
+    // reset_compose cancels in-progress dead key so the following 'e' produces plain "e"
+    assert_eq!(xkb.translate_key_press(13), (0xfe51, None));
+    xkb.reset_compose();
+    assert_eq!(
+        xkb.translate_key_press(18),
+        ('e' as u32, Some("e".to_string()))
+    );
+}
+
+#[test]
+fn fallback_modifiers_sync_from_keyboard_enter_keys() {
+    let mut xkb = XkbState::new();
+    let mut enter_bytes = Vec::new();
+    for sc in [42u32, 29u32, 30u32] {
+        enter_bytes.extend_from_slice(&sc.to_ne_bytes());
+    }
+    xkb.sync_fallback_modifiers_from_enter(&enter_bytes);
+    assert_eq!(
+        xkb.modifiers(),
+        KeyModifiers {
+            shift: true,
+            ctrl: true,
+            alt: false,
+            logo: false,
+        }
+    );
+
+    // subsequent Enter replaces prior fallback modifiers
+    let alt_bytes = 56u32.to_ne_bytes();
+    xkb.sync_fallback_modifiers_from_enter(&alt_bytes);
+    assert_eq!(
+        xkb.modifiers(),
+        KeyModifiers {
+            shift: false,
+            ctrl: false,
+            alt: true,
+            logo: false,
+        }
+    );
 }
 
 #[test]
@@ -161,6 +268,30 @@ fn key_repeat_state_machine_transitions() {
 }
 
 #[test]
+fn key_repeat_adopts_live_positive_rate_change() {
+    let t0 = Instant::now();
+    let mut repeat = KeyRepeatState::Idle;
+    repeat.on_key_press(30, t0, 25, 400);
+
+    // first fire at 400ms schedules next fire at +40ms (25/s -> 440ms)
+    assert_eq!(repeat.tick(t0 + Duration::from_millis(400), 25), vec![30]);
+    assert_eq!(
+        repeat.next_timeout(t0 + Duration::from_millis(400)),
+        Some(Duration::from_millis(40))
+    );
+
+    // live rate update to 50/s (20ms interval) applies immediately on next step without releasing
+    assert_eq!(
+        repeat.tick(t0 + Duration::from_millis(480), 50),
+        vec![30, 30, 30]
+    );
+    assert_eq!(
+        repeat.next_timeout(t0 + Duration::from_millis(480)),
+        Some(Duration::from_millis(20))
+    );
+}
+
+#[test]
 fn input_state_tick_repeat_emits_translated_key_events() {
     let mut input = InputState::new();
     let t0 = Instant::now();
@@ -207,12 +338,13 @@ fn pointer_scroll_normalization_sign_and_precedence() {
     f.add_continuous(15.0);
     assert_eq!(f.resolve_scroll_delta(), Some(-1.0));
 
-    // flush_into emits motion, buttons, wheel and resets
-    let mut f = PendingPointerFrame {
-        motion: Some((10.0, 20.0)),
-        ..PendingPointerFrame::default()
-    };
-    f.buttons.push((MouseButton::Left, true));
+    // flush_into emits actions in arrival order, coalesces adjacent motion, and resets
+    let mut f = PendingPointerFrame::default();
+    f.push_motion(1.0, 2.0);
+    f.push_motion(10.0, 20.0);
+    f.push_button(MouseButton::Left, true);
+    f.push_motion(30.0, 40.0);
+    f.push_motion(50.0, 60.0);
     f.add_v120(-120);
     let mut events = Vec::new();
     f.flush_into(&mut events);
@@ -224,10 +356,79 @@ fn pointer_scroll_normalization_sign_and_precedence() {
                 button: MouseButton::Left,
                 pressed: true,
             },
+            WindowEvent::PointerMoved { x: 50.0, y: 60.0 },
             WindowEvent::PointerWheel { delta: 1.0 },
         ]
     );
     assert_eq!(f.resolve_scroll_delta(), None);
+
+    // button before later motion in the same frame preserves order
+    let mut f = PendingPointerFrame::default();
+    f.push_button(MouseButton::Right, true);
+    f.push_motion(12.0, 34.0);
+    let mut events = Vec::new();
+    f.flush_into(&mut events);
+    assert_eq!(
+        events,
+        vec![
+            WindowEvent::PointerButton {
+                button: MouseButton::Right,
+                pressed: true,
+            },
+            WindowEvent::PointerMoved { x: 12.0, y: 34.0 },
+        ]
+    );
+
+    // clear discards buffered actions and scroll
+    f.push_motion(1.0, 1.0);
+    f.push_button(MouseButton::Left, true);
+    f.add_v120(-120);
+    f.clear();
+    let mut events = Vec::new();
+    f.flush_into(&mut events);
+    assert_eq!(events, Vec::new());
+}
+
+#[test]
+fn set_pointer_locked_requires_constraints_and_relative_pointer_manager() {
+    let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+    let conn = Connection::from_socket(client_sock).expect("wayland connection from socket");
+    let eq = conn.new_event_queue::<WaylandState>();
+    let qh = eq.handle();
+    let backend = conn.backend().downgrade();
+    let surface = WlSurface::inert(backend.clone());
+
+    // missing both managers
+    let mut input = InputState::new();
+    input.pointer = Some(WlPointer::inert(backend.clone()));
+    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.pointer_locked);
+
+    // missing relative_pointer_manager
+    input.pointer_constraints = Some(ZwpPointerConstraintsV1::inert(backend.clone()));
+    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.pointer_locked);
+
+    // missing pointer_constraints
+    input.pointer_constraints = None;
+    input.relative_pointer_manager = Some(ZwpRelativePointerManagerV1::inert(backend));
+    assert!(!input.set_pointer_locked(true, Some(&surface), None, None, &qh));
+    assert!(!input.pointer_locked);
+}
+
+#[test]
+fn release_pointer_clears_pending_and_emits_reset() {
+    let mut input = InputState::new();
+    input.pointer_enter_serial = Some(7);
+    input.pending_pointer.push_motion(5.0, 6.0);
+    let mut events = Vec::new();
+    input.release_pointer(Some(&mut events));
+    assert_eq!(events, vec![WindowEvent::PointerReset]);
+    assert_eq!(input.pointer_enter_serial, None);
+
+    let mut flushed = Vec::new();
+    input.pending_pointer.flush_into(&mut flushed);
+    assert_eq!(flushed, Vec::new());
 }
 
 #[test]

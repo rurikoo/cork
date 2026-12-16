@@ -1,6 +1,9 @@
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -23,6 +26,9 @@ use super::WindowEvent;
 use super::state::{ConfigureState, OutputEntry, WaylandState};
 
 delegate_noop!(WaylandState: ignore WlCompositor);
+delegate_noop!(WaylandState: ignore WlShm);
+delegate_noop!(WaylandState: ignore WlShmPool);
+delegate_noop!(WaylandState: ignore WlBuffer);
 delegate_noop!(WaylandState: ignore ZxdgDecorationManagerV1);
 delegate_noop!(WaylandState: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
@@ -50,6 +56,9 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
             } => match interface.as_str() {
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" if state.shm.is_none() => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "xdg_wm_base" if state.wm_base.is_none() => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
@@ -139,12 +148,15 @@ impl Dispatch<WlOutput, u32> for WaylandState {
 impl Dispatch<WlSurface, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         event: wl_surface::Event,
         (): &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if !state.is_main_surface(surface) {
+            return;
+        }
         match event {
             wl_surface::Event::Enter { output } => {
                 let id = output.id();
@@ -211,6 +223,7 @@ impl Dispatch<XdgSurface, ()> for WaylandState {
                         };
                         if !state.pending_activated {
                             state.input.stop_repeat();
+                            state.input.xkb.reset_compose();
                         }
                         state
                             .events

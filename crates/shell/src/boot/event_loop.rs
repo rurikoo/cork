@@ -73,6 +73,7 @@ pub(super) fn run_windowed_loop(
 ) -> Result<()> {
     let (started, deadline, fallback) = loop_timing(run_secs)?;
     let mut sent_init = false;
+    let mut reconciled_initial_focus = window.is_focused();
     let wl_ready = AtomicBool::new(false);
     let wl_fd_guard = LooperFdGuard::attach(window.fd(), &wl_ready)?;
     let mut close_requested = false;
@@ -91,6 +92,7 @@ pub(super) fn run_windowed_loop(
                     lifecycle.on_resize(*width, *height);
                 }
                 WindowEvent::FocusChanged(focused) => {
+                    reconciled_initial_focus = true;
                     lifecycle.on_focus_changed(*focused);
                     input.handle_event(event);
                 }
@@ -105,6 +107,14 @@ pub(super) fn run_windowed_loop(
         if close_requested {
             break;
         }
+        if !reconciled_initial_focus && linker::shims::egl_swap_count() >= 2 {
+            let focused = window.is_focused();
+            lifecycle.on_focus_changed(focused);
+            if !focused {
+                input.handle_event(&WindowEvent::FocusChanged(false));
+            }
+            reconciled_initial_focus = true;
+        }
         if !sent_init {
             let requested = handles.bootstrap_requested.lock().is_ok_and(|g| *g);
             if requested || started.elapsed() >= fallback {
@@ -113,10 +123,11 @@ pub(super) fn run_windowed_loop(
             }
         }
         if sent_init {
-            let locked = input.poll_pointer_locked();
-            window.set_pointer_locked(locked);
+            let requested = input.query_pointer_lock_requested();
+            let effective = window.set_pointer_locked(requested);
+            input.set_pointer_locked(effective);
         }
-        window.set_text_input_active(input.is_text_input_active());
+        window.set_text_input_active(input.text_input_session());
         if let Err(err) = window.flush() {
             eprintln!("[window] {err}");
             disconnected = true;

@@ -16,7 +16,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{self, ZwpTextInputV3};
 
 use super::WindowEvent;
-use super::input::map_linux_button;
+use super::pointer::map_linux_button;
 use super::state::WaylandState;
 
 impl Dispatch<WlSeat, ()> for WaylandState {
@@ -38,7 +38,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                     state.input.ensure_cursor_shape_device(qh);
                 }
             } else {
-                state.input.release_pointer();
+                state.input.release_pointer(Some(&mut state.events));
             }
 
             if caps.contains(wl_seat::Capability::Keyboard) {
@@ -46,7 +46,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                     state.input.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
             } else {
-                state.input.release_keyboard();
+                state.input.release_keyboard(Some(&mut state.events));
             }
         }
     }
@@ -59,7 +59,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
         event: wl_pointer::Event,
         (): &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let flush_now = pointer.version() < 5;
         match event {
@@ -69,29 +69,36 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_x,
                 surface_y,
             } => {
-                if state
-                    .wl_surface
-                    .as_ref()
-                    .is_some_and(|s| s.id() != surface.id())
-                {
+                if !state.is_main_surface(&surface) {
                     return;
                 }
                 state.input.pointer_enter_serial = Some(serial);
-                state.input.apply_cursor_visibility();
-                state.input.pending_pointer.motion = Some((surface_x as f32, surface_y as f32));
+                state.apply_cursor_visibility(qh);
+                state
+                    .input
+                    .pending_pointer
+                    .push_motion(surface_x as f32, surface_y as f32);
                 if flush_now {
                     state.input.pending_pointer.flush_into(&mut state.events);
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
+            wl_pointer::Event::Leave { surface, .. } => {
+                if !state.is_main_surface(&surface) {
+                    return;
+                }
                 state.input.pointer_enter_serial = None;
+                state.input.pending_pointer.clear();
+                state.events.push(WindowEvent::PointerReset);
             }
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
             } => {
-                state.input.pending_pointer.motion = Some((surface_x as f32, surface_y as f32));
+                state
+                    .input
+                    .pending_pointer
+                    .push_motion(surface_x as f32, surface_y as f32);
                 if flush_now {
                     state.input.pending_pointer.flush_into(&mut state.events);
                 }
@@ -104,7 +111,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 if let Some(mapped) = map_linux_button(button) {
                     let pressed =
                         matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                    state.input.pending_pointer.buttons.push((mapped, pressed));
+                    state.input.pending_pointer.push_button(mapped, pressed);
                     if flush_now {
                         state.input.pending_pointer.flush_into(&mut state.events);
                     }
@@ -153,9 +160,14 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
             } => {
                 state.input.xkb.load_keymap_fd(fd, size, fmt);
             }
+            wl_keyboard::Event::Enter { keys, .. } => {
+                state.input.xkb.sync_fallback_modifiers_from_enter(&keys);
+            }
             wl_keyboard::Event::Leave { .. } => {
                 state.input.stop_repeat();
                 state.input.xkb.clear_fallback_modifiers();
+                state.input.xkb.reset_compose();
+                state.events.push(WindowEvent::KeyboardReset);
             }
             wl_keyboard::Event::Key {
                 key,
@@ -164,8 +176,11 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
             } => {
                 let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
                 state.input.xkb.update_fallback_modifier(key, pressed);
-                let (keysym, translated_text) = state.input.xkb.translate_key(key);
-                let text = if pressed { translated_text } else { None };
+                let (keysym, text) = if pressed {
+                    state.input.xkb.translate_key_press(key)
+                } else {
+                    (state.input.xkb.translate_key_release(key), None)
+                };
                 let modifiers = state.input.xkb.modifiers();
                 state.events.push(WindowEvent::Key {
                     scancode: key,
@@ -253,10 +268,10 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
         event: zwp_locked_pointer_v1::Event,
         (): &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if matches!(event, zwp_locked_pointer_v1::Event::Locked) {
-            state.input.apply_cursor_visibility();
+            state.apply_cursor_visibility(qh);
         }
     }
 }
@@ -272,7 +287,7 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
     ) {
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {
-                if state.input.text_input_desired {
+                if state.input.text_input_session.is_some() {
                     state.input.enable_text_input();
                 }
             }

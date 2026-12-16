@@ -79,8 +79,8 @@ impl InputStateMachine {
         self.pointer.locked = locked;
     }
 
-    pub(super) fn is_text_input_active(&self) -> bool {
-        self.textbox.is_active()
+    pub(super) fn text_input_session(&self) -> Option<u64> {
+        self.textbox.session_id()
     }
 
     pub(super) fn apply_textbox_command(&mut self, cmd: TextBoxCommand) {
@@ -136,19 +136,14 @@ impl InputStateMachine {
                     delta: *delta,
                 });
             }
+            WindowEvent::PointerReset => self.release_held_buttons(out),
+            WindowEvent::KeyboardReset => self.release_held_keys(out),
             WindowEvent::FocusChanged(false) => {
-                let held = std::mem::take(&mut self.pointer.pressed_buttons);
-                for button in held {
-                    self.pointer.emit_button(button, false, out);
-                }
-                for (scancode, keycode) in self.pressed_keys.drain(..) {
-                    emit_key(out, false, scancode, keycode, false);
-                }
+                self.release_held_buttons(out);
+                self.release_held_keys(out);
             }
             WindowEvent::TextCommit(text) => {
-                if let TextBoxSession::Active(tb) = &mut self.textbox {
-                    tb.insert_str(text, out);
-                }
+                self.textbox.insert_str(text, out);
             }
             WindowEvent::Key {
                 scancode,
@@ -169,6 +164,19 @@ impl InputStateMachine {
         }
     }
 
+    fn release_held_buttons(&mut self, out: &mut Vec<InputAction>) {
+        let held = std::mem::take(&mut self.pointer.pressed_buttons);
+        for button in held {
+            self.pointer.emit_button(button, false, out);
+        }
+    }
+
+    fn release_held_keys(&mut self, out: &mut Vec<InputAction>) {
+        for (scancode, keycode) in self.pressed_keys.drain(..) {
+            emit_key(out, false, scancode, keycode, false);
+        }
+    }
+
     fn handle_key(
         &mut self,
         scancode: u32,
@@ -178,14 +186,10 @@ impl InputStateMachine {
         modifiers: KeyModifiers,
         out: &mut Vec<InputAction>,
     ) {
-        if let TextBoxSession::Active(tb) = &mut self.textbox {
+        if self.textbox.is_active() {
             if pressed {
-                if !modifiers.ctrl
-                    && !modifiers.alt
-                    && !modifiers.logo
-                    && tb.on_key_press(scancode, text, out)
-                {
-                    self.textbox = TextBoxSession::Inactive;
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
+                    self.textbox.on_key_press(scancode, text, out);
                 }
             } else if let Some(pos) = self.pressed_keys.iter().position(|&(sc, _)| sc == scancode) {
                 let (sc, keycode) = self.pressed_keys.remove(pos);

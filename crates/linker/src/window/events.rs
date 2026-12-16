@@ -40,6 +40,7 @@ pub enum WindowEvent {
     PointerWheel {
         delta: f32,
     },
+    PointerReset,
     Key {
         scancode: u32,
         keysym: u32,
@@ -48,5 +49,6 @@ pub enum WindowEvent {
         text: Option<String>,
         modifiers: KeyModifiers,
     },
+    KeyboardReset,
     TextCommit(String),
 }

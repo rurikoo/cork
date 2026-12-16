@@ -1,13 +1,16 @@
+mod cursor;
 mod dispatch;
 mod events;
 mod input;
 mod input_dispatch;
 mod native;
+mod pointer;
 mod repeat;
 mod state;
 #[cfg(test)]
 mod tests;
 mod xkb;
+mod xkb_compose;
 mod xkb_fallback;
 
 use std::io;
@@ -31,7 +34,7 @@ pub use native::{
     native_window_ptr, register_headless_window, release_native_window, resolve_egl_target,
 };
 use native::{deactivate_native_window, set_active_window};
-use state::{APP_ID, WaylandState};
+use state::{APP_ID, ConfigureState, WaylandState};
 
 /// wayland toplevel window using `xdg_toplevel` and `wl_egl_window`
 pub struct WaylandWindow {
@@ -198,16 +201,33 @@ impl WaylandWindow {
         }
     }
 
-    pub fn set_pointer_locked(&mut self, locked: bool) {
-        let qh = self.event_queue.handle();
-        let surface = self.state.wl_surface.as_ref();
-        self.state.input.set_pointer_locked(locked, surface, &qh);
-        let _ = self.conn.flush();
+    pub fn is_focused(&self) -> bool {
+        matches!(
+            self.state.configure_state,
+            ConfigureState::Configured { focused: true }
+        )
     }
 
-    pub fn set_text_input_active(&mut self, active: bool) {
+    pub fn is_pointer_locked(&self) -> bool {
+        self.state.input.pointer_locked
+    }
+
+    pub fn set_pointer_locked(&mut self, locked: bool) -> bool {
         let qh = self.event_queue.handle();
-        self.state.input.set_text_input_active(active, &qh);
+        let locked_now = self.state.input.set_pointer_locked(
+            locked,
+            self.state.wl_surface.as_ref(),
+            self.state.compositor.as_ref(),
+            self.state.shm.as_ref(),
+            &qh,
+        );
+        let _ = self.conn.flush();
+        locked_now
+    }
+
+    pub fn set_text_input_active(&mut self, session: Option<u64>) {
+        let qh = self.event_queue.handle();
+        self.state.input.set_text_input_active(session, &qh);
         let _ = self.conn.flush();
     }
 

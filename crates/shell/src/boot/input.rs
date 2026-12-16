@@ -156,19 +156,20 @@ impl<'vm, 'env> InputBridge<'vm, 'env> {
         }
     }
 
-    pub(super) fn poll_pointer_locked(&mut self) -> bool {
-        let locked =
-            if let (Some(f), Some(cls)) = (self.fns.get_mouse_locked_center, &self.input_cls) {
-                unsafe { f(self.raw_env, cls.as_raw()) }
-            } else {
-                false
-            };
-        self.state.set_pointer_locked(locked);
-        locked
+    pub(super) fn query_pointer_lock_requested(&self) -> bool {
+        if let (Some(f), Some(cls)) = (self.fns.get_mouse_locked_center, &self.input_cls) {
+            unsafe { f(self.raw_env, cls.as_raw()) }
+        } else {
+            false
+        }
     }
 
-    pub(super) fn is_text_input_active(&self) -> bool {
-        self.state.is_text_input_active()
+    pub(super) fn set_pointer_locked(&mut self, locked: bool) {
+        self.state.set_pointer_locked(locked);
+    }
+
+    pub(super) fn text_input_session(&self) -> Option<u64> {
+        self.state.text_input_session()
     }
 
     fn dispatch_action(&self, action: InputAction) {

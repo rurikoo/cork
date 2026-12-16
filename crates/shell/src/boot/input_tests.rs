@@ -216,7 +216,7 @@ fn textbox_show_preserves_initial_text_utf16_cursor_and_editing() {
         manual_focus_release: false,
         editable: true,
     });
-    assert!(sm.is_text_input_active());
+    assert!(sm.text_input_session().is_some());
 
     assert_eq!(
         run(&mut sm, &key(30, true, Some("😀"))),
@@ -283,7 +283,7 @@ fn textbox_enter_escape_lua_sync_and_gameplay_key_isolation() {
             pass(10, "chata", true, 5),
         ]
     );
-    assert!(!sm.is_text_input_active());
+    assert!(sm.text_input_session().is_none());
 
     // manual_focus_release keeps TextBox active on Enter without PassText(enter=true)
     sm.apply_textbox_command(show_box(11, "stay", false, true));
@@ -294,12 +294,12 @@ fn textbox_enter_escape_lua_sync_and_gameplay_key_isolation() {
             InputAction::ReturnPressed { textbox_ptr: 11 }
         ]
     );
-    assert!(sm.is_text_input_active());
+    assert!(sm.text_input_session().is_some());
     assert_eq!(
         run(&mut sm, &key(SCANCODE_ESC, true, None)),
         vec![InputAction::ReleaseFocus { textbox_ptr: 11 }]
     );
-    assert!(!sm.is_text_input_active());
+    assert!(sm.text_input_session().is_none());
 
     // multiline Enter inserts '\n'
     sm.apply_textbox_command(show_box(12, "line1", true, false));
@@ -318,5 +318,135 @@ fn textbox_enter_escape_lua_sync_and_gameplay_key_isolation() {
     );
 
     sm.apply_textbox_command(TextBoxCommand::Hide);
-    assert!(!sm.is_text_input_active());
+    assert!(sm.text_input_session().is_none());
+}
+
+#[test]
+fn pointer_reset_releases_only_held_buttons() {
+    let mut sm = InputStateMachine::default();
+    let _ = run(&mut sm, &WindowEvent::PointerMoved { x: 10.0, y: 20.0 });
+    let _ = run(
+        &mut sm,
+        &WindowEvent::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    );
+    let _ = run(&mut sm, &key(17, true, Some("w")));
+
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerReset),
+        vec![btn(10.0, 20.0, false, 0)]
+    );
+    assert_eq!(run(&mut sm, &WindowEvent::PointerReset), []);
+    // held key was not released by PointerReset
+    assert_eq!(
+        run(&mut sm, &key(17, false, None)),
+        vec![key_act(false, 17, 51)]
+    );
+}
+
+#[test]
+fn keyboard_reset_releases_only_held_keys() {
+    let mut sm = InputStateMachine::default();
+    let _ = run(&mut sm, &WindowEvent::PointerMoved { x: 15.0, y: 25.0 });
+    let _ = run(
+        &mut sm,
+        &WindowEvent::PointerButton {
+            button: MouseButton::Right,
+            pressed: true,
+        },
+    );
+    let _ = run(&mut sm, &key(17, true, Some("w")));
+
+    assert_eq!(
+        run(&mut sm, &WindowEvent::KeyboardReset),
+        vec![key_act(false, 17, 51)]
+    );
+    assert_eq!(run(&mut sm, &WindowEvent::KeyboardReset), []);
+    // held mouse button was not released by KeyboardReset
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::PointerButton {
+                button: MouseButton::Right,
+                pressed: false,
+            }
+        ),
+        vec![btn(15.0, 25.0, false, 1)]
+    );
+}
+
+#[test]
+fn negotiated_pointer_lock_false_keeps_and_restores_absolute_motion() {
+    let mut sm = InputStateMachine::default();
+
+    // negotiated false keeps absolute PointerMoved active
+    sm.set_pointer_locked(false);
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 40.0, y: 60.0 }),
+        vec![mv(40.0, 60.0, 0.0, 0.0)]
+    );
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 55.0, y: 65.0 }),
+        vec![mv(55.0, 65.0, 15.0, 5.0)]
+    );
+
+    // lock acquired -> absolute suppressed, relative forwarded
+    sm.set_pointer_locked(true);
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 200.0, y: 200.0 }),
+        []
+    );
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::PointerRelativeMoved { dx: 3.0, dy: -4.0 }
+        ),
+        vec![mv(55.0, 65.0, 3.0, -4.0)]
+    );
+
+    // lock lost / negotiated false -> absolute motion restored
+    sm.set_pointer_locked(false);
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 60.0, y: 70.0 }),
+        vec![mv(60.0, 70.0, 5.0, 5.0)]
+    );
+}
+
+#[test]
+fn textbox_session_generation_advances_across_replacements_and_clears() {
+    let mut sm = InputStateMachine::default();
+    assert_eq!(sm.text_input_session(), None);
+
+    sm.apply_textbox_command(show_box(1, "a", false, false));
+    let g1 = sm.text_input_session().expect("session after Show(A)");
+
+    // LuaTextChanged updates buffer without advancing session generation
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged("a2".to_owned()));
+    assert_eq!(sm.text_input_session(), Some(g1));
+
+    // direct replacement Show(B) without intermediate Hide advances generation
+    sm.apply_textbox_command(show_box(2, "b", false, false));
+    let g2 = sm.text_input_session().expect("session after Show(B)");
+    assert_ne!(g2, g1);
+
+    // Hide + Show(C) in one drain still advances generation
+    sm.apply_textbox_command(TextBoxCommand::Hide);
+    sm.apply_textbox_command(show_box(3, "c", false, false));
+    let g3 = sm
+        .text_input_session()
+        .expect("session after Hide + Show(C)");
+    assert_ne!(g3, g2);
+
+    // Escape deactivates session
+    let _ = run(&mut sm, &key(SCANCODE_ESC, true, None));
+    assert_eq!(sm.text_input_session(), None);
+
+    // Hide deactivates session
+    sm.apply_textbox_command(show_box(4, "d", false, false));
+    let g4 = sm.text_input_session().expect("session after Show(D)");
+    assert_ne!(g4, g3);
+    sm.apply_textbox_command(TextBoxCommand::Hide);
+    assert_eq!(sm.text_input_session(), None);
 }
