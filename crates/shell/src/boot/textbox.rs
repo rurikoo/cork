@@ -11,6 +11,7 @@ struct ActiveTextBox {
     generation: u64,
     textbox_ptr: i64,
     text: String,
+    selection_start_byte: usize,
     cursor_byte: usize,
     multiline: bool,
     manual_focus_release: bool,
@@ -18,6 +19,18 @@ struct ActiveTextBox {
 }
 
 impl ActiveTextBox {
+    fn selection_range(&self) -> (usize, usize) {
+        (
+            self.selection_start_byte.min(self.cursor_byte),
+            self.selection_start_byte.max(self.cursor_byte),
+        )
+    }
+
+    fn set_collapsed_cursor(&mut self, pos: usize) {
+        self.selection_start_byte = pos;
+        self.cursor_byte = pos;
+    }
+
     fn cursor_utf16(&self) -> i32 {
         cursor_utf16(&self.text, self.cursor_byte)
     }
@@ -42,16 +55,17 @@ impl ActiveTextBox {
         if !self.editable || s.is_empty() {
             return;
         }
+        let (start, end) = self.selection_range();
         if !self.multiline && s.contains(['\r', '\n']) {
             let filtered: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
             if filtered.is_empty() {
                 return;
             }
-            self.text.insert_str(self.cursor_byte, &filtered);
-            self.cursor_byte += filtered.len();
+            self.text.replace_range(start..end, &filtered);
+            self.set_collapsed_cursor(start + filtered.len());
         } else {
-            self.text.insert_str(self.cursor_byte, s);
-            self.cursor_byte += s.len();
+            self.text.replace_range(start..end, s);
+            self.set_collapsed_cursor(start + s.len());
         }
         self.emit_sync(out);
         self.emit_pass(false, out);
@@ -85,33 +99,52 @@ impl ActiveTextBox {
                     }
                 }
             }
-            SCANCODE_BACKSPACE if self.editable && self.cursor_byte > 0 => {
-                let prev = prev_char_boundary(&self.text, self.cursor_byte);
-                self.text.drain(prev..self.cursor_byte);
-                self.cursor_byte = prev;
-                self.emit_sync(out);
-                self.emit_pass(false, out);
+            SCANCODE_BACKSPACE if self.editable => {
+                let (start, end) = self.selection_range();
+                if start != end {
+                    self.text.drain(start..end);
+                    self.set_collapsed_cursor(start);
+                    self.emit_sync(out);
+                    self.emit_pass(false, out);
+                } else if self.cursor_byte > 0 {
+                    let prev = prev_char_boundary(&self.text, self.cursor_byte);
+                    self.text.drain(prev..self.cursor_byte);
+                    self.set_collapsed_cursor(prev);
+                    self.emit_sync(out);
+                    self.emit_pass(false, out);
+                }
             }
-            SCANCODE_DELETE if self.editable && self.cursor_byte < self.text.len() => {
-                let next = next_char_boundary(&self.text, self.cursor_byte);
-                self.text.drain(self.cursor_byte..next);
-                self.emit_sync(out);
-                self.emit_pass(false, out);
+            SCANCODE_DELETE if self.editable => {
+                let (start, end) = self.selection_range();
+                if start != end {
+                    self.text.drain(start..end);
+                    self.set_collapsed_cursor(start);
+                    self.emit_sync(out);
+                    self.emit_pass(false, out);
+                } else if self.cursor_byte < self.text.len() {
+                    let next = next_char_boundary(&self.text, self.cursor_byte);
+                    self.text.drain(self.cursor_byte..next);
+                    self.set_collapsed_cursor(self.cursor_byte);
+                    self.emit_sync(out);
+                    self.emit_pass(false, out);
+                }
             }
             SCANCODE_LEFT => {
-                self.cursor_byte = prev_char_boundary(&self.text, self.cursor_byte);
+                let pos = prev_char_boundary(&self.text, self.cursor_byte);
+                self.set_collapsed_cursor(pos);
                 self.emit_sync(out);
             }
             SCANCODE_RIGHT => {
-                self.cursor_byte = next_char_boundary(&self.text, self.cursor_byte);
+                let pos = next_char_boundary(&self.text, self.cursor_byte);
+                self.set_collapsed_cursor(pos);
                 self.emit_sync(out);
             }
             SCANCODE_HOME => {
-                self.cursor_byte = 0;
+                self.set_collapsed_cursor(0);
                 self.emit_sync(out);
             }
             SCANCODE_END => {
-                self.cursor_byte = self.text.len();
+                self.set_collapsed_cursor(self.text.len());
                 self.emit_sync(out);
             }
             SCANCODE_BACKSPACE | SCANCODE_DELETE => {}
@@ -163,16 +196,24 @@ impl TextBoxSession {
                 textbox_ptr,
                 use_overlay: _,
                 initial_text,
+                selection_utf16,
                 multiline,
                 manual_focus_release,
                 editable,
             } => {
                 self.next_generation = self.next_generation.wrapping_add(1).max(1);
-                let cursor_byte = initial_text.len();
+                let (selection_start_byte, cursor_byte) = match selection_utf16 {
+                    Some((start, end)) => (
+                        utf16_offset_to_byte(&initial_text, start.min(end)),
+                        utf16_offset_to_byte(&initial_text, start.max(end)),
+                    ),
+                    None => (initial_text.len(), initial_text.len()),
+                };
                 self.active = Some(ActiveTextBox {
                     generation: self.next_generation,
                     textbox_ptr,
                     text: initial_text,
+                    selection_start_byte,
                     cursor_byte,
                     multiline,
                     manual_focus_release,
@@ -180,12 +221,21 @@ impl TextBoxSession {
                 });
             }
             TextBoxCommand::Hide => self.active = None,
-            TextBoxCommand::LuaTextChanged(new_text) => {
+            TextBoxCommand::LuaTextChanged {
+                text: new_text,
+                selection_utf16,
+            } => {
                 if let Some(tb) = &mut self.active {
                     tb.text = new_text;
-                    tb.cursor_byte = tb
-                        .text
-                        .floor_char_boundary(tb.cursor_byte.min(tb.text.len()));
+                    if let Some((start, end)) = selection_utf16 {
+                        tb.selection_start_byte = utf16_offset_to_byte(&tb.text, start.min(end));
+                        tb.cursor_byte = utf16_offset_to_byte(&tb.text, start.max(end));
+                    } else {
+                        let clamped = tb
+                            .text
+                            .floor_char_boundary(tb.cursor_byte.min(tb.text.len()));
+                        tb.set_collapsed_cursor(clamped);
+                    }
                 }
             }
         }
@@ -194,6 +244,17 @@ impl TextBoxSession {
 
 pub(super) fn cursor_utf16(text: &str, cursor_byte: usize) -> i32 {
     text[..cursor_byte].encode_utf16().count() as i32
+}
+
+fn utf16_offset_to_byte(text: &str, target_utf16: usize) -> usize {
+    let mut utf16 = 0;
+    for (idx, ch) in text.char_indices() {
+        if utf16 >= target_utf16 {
+            return idx;
+        }
+        utf16 += ch.len_utf16();
+    }
+    text.len()
 }
 
 fn prev_char_boundary(text: &str, cursor_byte: usize) -> usize {

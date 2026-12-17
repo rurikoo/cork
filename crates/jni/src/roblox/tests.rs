@@ -368,16 +368,21 @@ fn input_classes_configuration_and_textbox_callbacks() {
                 textbox_ptr: 0x1234,
                 use_overlay: true,
                 initial_text: "café 日本語".to_string(),
+                selection_utf16: None,
                 multiline: true,
                 manual_focus_release: false,
                 editable: true,
             },
-            TextBoxCommand::LuaTextChanged("updated 1".to_string()),
+            TextBoxCommand::LuaTextChanged {
+                text: "updated 1".to_string(),
+                selection_utf16: None,
+            },
             TextBoxCommand::Hide,
             TextBoxCommand::Show {
                 textbox_ptr: 0x5678,
                 use_overlay: false,
                 initial_text: "héllo".to_string(),
+                selection_utf16: None,
                 multiline: false,
                 manual_focus_release: true,
                 editable: false,
@@ -386,11 +391,15 @@ fn input_classes_configuration_and_textbox_callbacks() {
                 textbox_ptr: 0x9abc,
                 use_overlay: false,
                 initial_text: String::new(),
+                selection_utf16: None,
                 multiline: false,
                 manual_focus_release: false,
                 editable: true,
             },
-            TextBoxCommand::LuaTextChanged("updated 2".to_string()),
+            TextBoxCommand::LuaTextChanged {
+                text: "updated 2".to_string(),
+                selection_utf16: None,
+            },
             TextBoxCommand::Hide,
         ]
     );
@@ -474,9 +483,9 @@ fn game_text_input_state_and_input_connection_emit_textbox_commands() {
             &state_cls,
             "(Ljava/lang/String;IIII)V",
             &[
-                JStr(env.new_string("seed").unwrap()),
-                Int(4),
-                Int(4),
+                JStr(env.new_string("abcd").unwrap()),
+                Int(1),
+                Int(1),
                 Int(-1),
                 Int(-1),
             ],
@@ -490,9 +499,9 @@ fn game_text_input_state_and_input_connection_emit_textbox_commands() {
     else {
         panic!("expected State.text string");
     };
-    assert_eq!(state_text.to_string_lossy().unwrap(), "seed");
-    assert_eq!(int_field(&state_cls, &state, "selectionStart"), 4);
-    assert_eq!(int_field(&state_cls, &state, "selectionEnd"), 4);
+    assert_eq!(state_text.to_string_lossy().unwrap(), "abcd");
+    assert_eq!(int_field(&state_cls, &state, "selectionStart"), 1);
+    assert_eq!(int_field(&state_cls, &state, "selectionEnd"), 1);
     assert_eq!(int_field(&state_cls, &state, "composingRegionStart"), -1);
     assert_eq!(int_field(&state_cls, &state, "composingRegionEnd"), -1);
 
@@ -563,12 +572,16 @@ fn game_text_input_state_and_input_connection_emit_textbox_commands() {
             TextBoxCommand::Show {
                 textbox_ptr: 0,
                 use_overlay: false,
-                initial_text: "seed".to_string(),
+                initial_text: "abcd".to_string(),
+                selection_utf16: Some((1, 1)),
                 multiline: true,
                 manual_focus_release: false,
                 editable: true,
             },
-            TextBoxCommand::LuaTextChanged("lua-updated".to_string()),
+            TextBoxCommand::LuaTextChanged {
+                text: "lua-updated".to_string(),
+                selection_utf16: Some((11, 11)),
+            },
             TextBoxCommand::Hide,
         ]
     );

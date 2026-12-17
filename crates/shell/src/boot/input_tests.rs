@@ -34,6 +34,7 @@ fn show_box(ptr: i64, text: &str, multiline: bool, manual_focus_release: bool) -
         textbox_ptr: ptr,
         use_overlay: false,
         initial_text: text.to_owned(),
+        selection_utf16: None,
         multiline,
         manual_focus_release,
         editable: true,
@@ -216,6 +217,7 @@ fn textbox_show_preserves_initial_text_utf16_cursor_and_editing() {
         textbox_ptr: 42,
         use_overlay: true,
         initial_text: "hi".to_owned(),
+        selection_utf16: None,
         multiline: false,
         manual_focus_release: false,
         editable: true,
@@ -322,7 +324,10 @@ fn textbox_enter_escape_lua_sync_and_gameplay_key_isolation() {
     // LuaTextChanged updates buffer and clamps cursor to a valid UTF-8 boundary
     let _ = run(&mut sm, &key(SCANCODE_HOME, true, None));
     let _ = run(&mut sm, &key(SCANCODE_RIGHT, true, None));
-    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged("😀".to_owned()));
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged {
+        text: "😀".to_owned(),
+        selection_utf16: None,
+    });
     assert_eq!(
         run(&mut sm, &key(SCANCODE_RIGHT, true, None)),
         vec![sync("😀", 2)]
@@ -439,7 +444,10 @@ fn textbox_session_generation_advances_across_replacements_and_clears() {
     let g1 = sm.text_input_session().expect("session after Show(A)");
 
     // LuaTextChanged updates buffer without advancing session generation
-    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged("a2".to_owned()));
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged {
+        text: "a2".to_owned(),
+        selection_utf16: None,
+    });
     assert_eq!(sm.text_input_session(), Some(g1));
 
     // direct replacement Show(B) without intermediate Hide advances generation
@@ -569,11 +577,13 @@ fn held_key_repeats_do_not_cross_input_targets() {
         vec![key_act(false, 30, 29)]
     );
 
-    // press B in textbox -> repeat B works in same textbox -> close textbox -> repeat B ignored in gameplay
+    // press B in textbox -> repeat B works in same textbox -> press/release Shift does not break repeat
     assert_eq!(
         run(&mut sm, &key(48, true, Some("b"))),
         vec![sync("b", 1), pass(1, "b", false, 1)]
     );
+    assert_eq!(run(&mut sm, &key(42, true, None)), []);
+    assert_eq!(run(&mut sm, &key(42, false, None)), []);
     assert_eq!(
         run(&mut sm, &key_with_repeat(48, true, true, Some("b"))),
         vec![sync("bb", 2), pass(1, "bb", false, 2)]
@@ -584,4 +594,45 @@ fn held_key_repeats_do_not_cross_input_targets() {
         []
     );
     assert_eq!(run(&mut sm, &key(48, false, None)), []);
+}
+
+#[test]
+fn game_text_input_selection_sets_cursor_and_replaces_range() {
+    let mut sm = InputStateMachine::default();
+    sm.apply_textbox_command(TextBoxCommand::Show {
+        textbox_ptr: 0,
+        use_overlay: false,
+        initial_text: "abcd".to_owned(),
+        selection_utf16: Some((1, 1)),
+        multiline: false,
+        manual_focus_release: false,
+        editable: true,
+    });
+    let s1 = sm.text_input_session().unwrap();
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "X".to_owned(),
+            }
+        ),
+        vec![sync("aXbcd", 2), pass(0, "aXbcd", false, 2)]
+    );
+
+    // LuaTextChanged with a range selection replaces that span on next commit
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged {
+        text: "abcd".to_owned(),
+        selection_utf16: Some((1, 3)),
+    });
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "X".to_owned(),
+            }
+        ),
+        vec![sync("aXd", 2), pass(0, "aXd", false, 2)]
+    );
 }

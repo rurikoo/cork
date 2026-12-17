@@ -24,7 +24,17 @@ struct GameTextStateData {
 struct GameTextInputBridge {
     active: bool,
     text: String,
+    selection_utf16: Option<(usize, usize)>,
     multiline: bool,
+}
+
+fn normalize_selection_utf16(start: i32, end: i32) -> Option<(usize, usize)> {
+    match (usize::try_from(start).ok(), usize::try_from(end).ok()) {
+        (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
+        (None, Some(b)) => Some((b, b)),
+        (Some(a), None) => Some((a, a)),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +130,7 @@ fn handle_show_keyboard(
             textbox_ptr,
             use_overlay,
             initial_text,
+            selection_utf16: None,
             multiline: meta.multiline,
             manual_focus_release: meta.manual_focus_release,
             editable: meta.editable,
@@ -136,7 +147,13 @@ fn handle_lua_text_changed(
         Some(Value::String(s)) => s.to_string_lossy()?,
         _ => String::new(),
     };
-    push_command(queue, TextBoxCommand::LuaTextChanged(text));
+    push_command(
+        queue,
+        TextBoxCommand::LuaTextChanged {
+            text,
+            selection_utf16: None,
+        },
+    );
     Ok(())
 }
 
@@ -239,21 +256,33 @@ pub(super) fn register_game_text_input(
         "setState",
         "(Lcom/google/androidgamesdk/gametextinput/State;)V",
         move |_, _, args| {
-            let text = match args.first() {
+            let (text, selection_utf16) = match args.first() {
                 Some(Value::Object(obj)) => obj
                     .downcast_ref::<GameTextStateData>()
-                    .map(|d| d.text.clone())
+                    .map(|d| {
+                        (
+                            d.text.clone(),
+                            normalize_selection_utf16(d.selection_start, d.selection_end),
+                        )
+                    })
                     .unwrap_or_default(),
-                _ => String::new(),
+                _ => (String::new(), None),
             };
             let active = if let Ok(mut guard) = b.lock() {
                 guard.text.clone_from(&text);
+                guard.selection_utf16 = selection_utf16;
                 guard.active
             } else {
                 false
             };
             if active {
-                push_command(&q, TextBoxCommand::LuaTextChanged(text));
+                push_command(
+                    &q,
+                    TextBoxCommand::LuaTextChanged {
+                        text,
+                        selection_utf16,
+                    },
+                );
             }
             Ok(Value::Void)
         },
@@ -263,11 +292,11 @@ pub(super) fn register_game_text_input(
     let q = Arc::clone(textbox_commands);
     ic_cls.register_method("setSoftKeyboardActive", "(ZI)V", move |_, _, args| {
         let active = bool_arg(args, 0, false);
-        let (initial_text, multiline) = b.lock().map_or_else(
-            |_| (String::new(), false),
+        let (initial_text, selection_utf16, multiline) = b.lock().map_or_else(
+            |_| (String::new(), None, false),
             |mut guard| {
                 guard.active = active;
-                (guard.text.clone(), guard.multiline)
+                (guard.text.clone(), guard.selection_utf16, guard.multiline)
             },
         );
         let cmd = if active {
@@ -275,6 +304,7 @@ pub(super) fn register_game_text_input(
                 textbox_ptr: 0,
                 use_overlay: false,
                 initial_text,
+                selection_utf16,
                 multiline,
                 manual_focus_release: false,
                 editable: true,

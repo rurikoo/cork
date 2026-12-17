@@ -127,21 +127,18 @@ pub fn get_undefined_symbols(path: &Path) -> HashSet<String> {
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(
-        data.get(offset..offset + 2)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        data.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(4)?;
+    Some(u32::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
 }
 
 fn read_u64_le(data: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        data.get(offset..offset + 8)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
 }
 
 fn find_section(data: &[u8], target_name: &[u8]) -> Option<(u64, usize, usize)> {
@@ -149,16 +146,18 @@ fn find_section(data: &[u8], target_name: &[u8]) -> Option<(u64, usize, usize)> 
     let shentsize = usize::from(read_u16_le(data, 0x3a)?);
     let shnum = usize::from(read_u16_le(data, 0x3c)?);
     let shstrndx = usize::from(read_u16_le(data, 0x3e)?);
-    if shentsize < 64 || shstrndx >= shnum {
+    let table_size = shnum.checked_mul(shentsize)?;
+    let table_end = shoff.checked_add(table_size)?;
+    if shentsize < 64 || shstrndx >= shnum || table_end > data.len() {
         return None;
     }
-    let shstr_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
+    let shstr_hdr = shoff + shstrndx * shentsize;
     let shstr_off = usize::try_from(read_u64_le(data, shstr_hdr + 0x18)?).ok()?;
     let shstr_size = usize::try_from(read_u64_le(data, shstr_hdr + 0x20)?).ok()?;
     let shstr = data.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
 
     for i in 0..shnum {
-        let hdr = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        let hdr = shoff + i * shentsize;
         let name_off = usize::try_from(read_u32_le(data, hdr)?).ok()?;
         let rest = shstr.get(name_off..)?;
         let end = rest.iter().position(|&b| b == 0)?;
@@ -355,5 +354,19 @@ mod tests {
         elf[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
 
         assert_eq!(find_textbox_hide_offset_bytes(&elf), Some(0xbe6));
+    }
+
+    #[test]
+    fn find_textbox_hide_offset_rejects_overflowing_section_table() {
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(&ELFMAG);
+        elf[4] = ELFCLASS64;
+        elf[0x12..0x14].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&1u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&0u16.to_le_bytes());
+
+        assert_eq!(find_textbox_hide_offset_bytes(&elf), None);
     }
 }

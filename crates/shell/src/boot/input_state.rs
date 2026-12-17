@@ -71,7 +71,7 @@ impl PointerState {
 pub(super) struct InputStateMachine {
     pointer: PointerState,
     pressed_keys: Vec<(u32, i32)>,
-    textbox_pressed_key: Option<(u32, u64)>,
+    textbox_pressed_keys: Vec<(u32, u64)>,
     textbox: TextBoxSession,
 }
 
@@ -179,7 +179,7 @@ impl InputStateMachine {
     }
 
     fn release_held_keys(&mut self, out: &mut Vec<InputAction>) {
-        self.textbox_pressed_key = None;
+        self.textbox_pressed_keys.clear();
         for (scancode, keycode) in self.pressed_keys.drain(..) {
             emit_key(out, false, scancode, keycode, false);
         }
@@ -197,22 +197,18 @@ impl InputStateMachine {
         if let Some(session) = self.textbox.session_id() {
             if pressed {
                 if repeat {
-                    if self.textbox_pressed_key != Some((scancode, session)) {
+                    if !self.textbox_pressed_keys.contains(&(scancode, session)) {
                         return;
                     }
                 } else {
-                    self.textbox_pressed_key = Some((scancode, session));
+                    self.textbox_pressed_keys.retain(|&(sc, _)| sc != scancode);
+                    self.textbox_pressed_keys.push((scancode, session));
                 }
                 if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
                     self.textbox.on_key_press(scancode, text, out);
                 }
             } else {
-                if self
-                    .textbox_pressed_key
-                    .is_some_and(|(sc, _)| sc == scancode)
-                {
-                    self.textbox_pressed_key = None;
-                }
+                self.textbox_pressed_keys.retain(|&(sc, _)| sc != scancode);
                 if let Some(pos) = self.pressed_keys.iter().position(|&(sc, _)| sc == scancode) {
                     let (sc, keycode) = self.pressed_keys.remove(pos);
                     emit_key(out, false, sc, keycode, false);
@@ -221,12 +217,8 @@ impl InputStateMachine {
             return;
         }
 
-        if !pressed
-            && self
-                .textbox_pressed_key
-                .is_some_and(|(sc, _)| sc == scancode)
-        {
-            self.textbox_pressed_key = None;
+        if !pressed {
+            self.textbox_pressed_keys.retain(|&(sc, _)| sc != scancode);
         }
         let Some(keycode) = evdev_to_android_keycode(scancode) else {
             return;

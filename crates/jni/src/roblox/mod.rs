@@ -21,12 +21,16 @@ pub enum TextBoxCommand {
         textbox_ptr: i64,
         use_overlay: bool,
         initial_text: String,
+        selection_utf16: Option<(usize, usize)>,
         multiline: bool,
         manual_focus_release: bool,
         editable: bool,
     },
     Hide,
-    LuaTextChanged(String),
+    LuaTextChanged {
+        text: String,
+        selection_utf16: Option<(usize, usize)>,
+    },
 }
 
 /// configuration for the roblox jni environment

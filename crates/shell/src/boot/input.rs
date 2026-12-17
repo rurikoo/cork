@@ -147,7 +147,7 @@ impl<'vm, 'env> InputBridge<'vm, 'env> {
         };
         while let Some(cmd) = guard.pop_front() {
             if self.debug {
-                println!("[input] textbox cmd: {cmd:?}");
+                log_textbox_command_redacted(&cmd);
             }
             self.state.apply_textbox_command(cmd);
         }
@@ -257,5 +257,30 @@ impl<'vm, 'env> InputBridge<'vm, 'env> {
                 }
             }
         }
+    }
+}
+
+fn log_textbox_command_redacted(cmd: &TextBoxCommand) {
+    match cmd {
+        TextBoxCommand::Show {
+            textbox_ptr,
+            use_overlay,
+            initial_text,
+            selection_utf16,
+            multiline,
+            manual_focus_release,
+            editable,
+        } => println!(
+            "[input] textbox cmd: Show(ptr=0x{textbox_ptr:x}, overlay={use_overlay}, len={}, sel={selection_utf16:?}, multiline={multiline}, manual_release={manual_focus_release}, editable={editable})",
+            initial_text.len()
+        ),
+        TextBoxCommand::Hide => println!("[input] textbox cmd: Hide"),
+        TextBoxCommand::LuaTextChanged {
+            text,
+            selection_utf16,
+        } => println!(
+            "[input] textbox cmd: LuaTextChanged(len={}, sel={selection_utf16:?})",
+            text.len()
+        ),
     }
 }
