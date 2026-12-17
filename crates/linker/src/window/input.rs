@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
@@ -24,6 +25,7 @@ use super::xkb::XkbState;
 
 const DEFAULT_REPEAT_RATE: i32 = 25;
 const DEFAULT_REPEAT_DELAY_MS: i32 = 400;
+const MAX_TRACKED_TEXT_INPUT_COMMITS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct InputState {
@@ -39,9 +41,12 @@ pub(crate) struct InputState {
 
     pub(crate) pending_pointer: PendingPointerFrame,
     pub(crate) pointer_enter_serial: Option<u32>,
+    pub(crate) pointer_lock_requested: bool,
     pub(crate) pointer_locked: bool,
 
     pub(crate) text_input_session: Option<u64>,
+    pub(crate) text_input_commit_serial: u32,
+    pub(crate) text_input_serial_sessions: VecDeque<(u32, Option<u64>)>,
     pub(crate) pending_commit: Option<String>,
 
     pub(crate) xkb: XkbState,
@@ -75,13 +80,13 @@ impl InputState {
 
     pub(crate) fn set_pointer_locked(
         &mut self,
-        locked: bool,
+        requested: bool,
         surface: Option<&WlSurface>,
         qh: &QueueHandle<WaylandState>,
     ) -> bool {
-        if locked {
-            if self.pointer_locked {
-                return true;
+        if requested {
+            if self.pointer_lock_requested {
+                return self.pointer_locked;
             }
             let (Some(constraints), Some(rel_mgr), Some(surface), Some(pointer)) = (
                 &self.pointer_constraints,
@@ -100,11 +105,12 @@ impl InputState {
                 (),
             ));
             self.relative_pointer = Some(rel_mgr.get_relative_pointer(pointer, qh, ()));
-            self.pointer_locked = true;
+            self.pointer_lock_requested = true;
             self.hide_cursor();
-            true
+            self.pointer_locked
         } else {
-            if !self.pointer_locked
+            if !self.pointer_lock_requested
+                && !self.pointer_locked
                 && self.locked_pointer.is_none()
                 && self.relative_pointer.is_none()
             {
@@ -116,10 +122,38 @@ impl InputState {
             if let Some(rp) = self.relative_pointer.take() {
                 rp.destroy();
             }
+            self.pointer_lock_requested = false;
             self.pointer_locked = false;
             self.hide_cursor();
             false
         }
+    }
+
+    pub(crate) fn commit_text_input(&mut self, session: Option<u64>) {
+        if let Some(ref ti) = self.text_input {
+            ti.commit();
+            self.record_text_input_commit(session);
+        }
+    }
+
+    pub(crate) fn record_text_input_commit(&mut self, session: Option<u64>) {
+        self.text_input_commit_serial = self.text_input_commit_serial.wrapping_add(1);
+        if self.text_input_serial_sessions.len() >= MAX_TRACKED_TEXT_INPUT_COMMITS {
+            self.text_input_serial_sessions.pop_front();
+        }
+        self.text_input_serial_sessions
+            .push_back((self.text_input_commit_serial, session));
+    }
+
+    pub(crate) fn resolve_text_input_done_serial(&mut self, serial: u32) -> Option<u64> {
+        let idx = self
+            .text_input_serial_sessions
+            .iter()
+            .position(|&(s, _)| s == serial)?;
+        self.text_input_serial_sessions.drain(..idx);
+        self.text_input_serial_sessions
+            .front()
+            .and_then(|&(_, session)| session)
     }
 
     pub(crate) fn set_text_input_active(
@@ -133,6 +167,8 @@ impl InputState {
         }
         let prev = self.text_input_session;
         self.text_input_session = session;
+        self.xkb.reset_compose();
+        self.stop_repeat();
         match (prev, session) {
             (Some(_), Some(_)) => {
                 self.pending_commit = None;
@@ -140,8 +176,8 @@ impl InputState {
                     ti.disable();
                     ti.enable();
                     ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
-                    ti.commit();
                 }
+                self.commit_text_input(session);
             }
             (None, Some(_)) => {
                 self.enable_text_input();
@@ -150,18 +186,18 @@ impl InputState {
                 self.pending_commit = None;
                 if let Some(ref ti) = self.text_input {
                     ti.disable();
-                    ti.commit();
                 }
+                self.commit_text_input(None);
             }
         }
     }
 
-    pub(crate) fn enable_text_input(&self) {
+    pub(crate) fn enable_text_input(&mut self) {
         if let Some(ref ti) = self.text_input {
             ti.enable();
             ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
-            ti.commit();
         }
+        self.commit_text_input(self.text_input_session);
     }
 
     pub(crate) fn stop_repeat(&mut self) {
@@ -189,6 +225,7 @@ impl InputState {
 
     pub(crate) fn release_pointer(&mut self, events: Option<&mut Vec<WindowEvent>>) {
         let had_pointer = self.pointer.is_some() || self.pointer_enter_serial.is_some();
+        let was_locked = self.pointer_locked;
         if let Some(lp) = self.locked_pointer.take() {
             lp.destroy();
         }
@@ -202,9 +239,15 @@ impl InputState {
         }
         self.pending_pointer.clear();
         self.pointer_enter_serial = None;
+        self.pointer_lock_requested = false;
         self.pointer_locked = false;
-        if had_pointer && let Some(events) = events {
-            events.push(WindowEvent::PointerReset);
+        if let Some(events) = events {
+            if was_locked {
+                events.push(WindowEvent::PointerLockChanged(false));
+            }
+            if had_pointer {
+                events.push(WindowEvent::PointerReset);
+            }
         }
     }
 

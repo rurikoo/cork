@@ -9,11 +9,15 @@ use super::keymap::{
 use super::textbox::cursor_utf16;
 
 fn key(scancode: u32, pressed: bool, text: Option<&str>) -> WindowEvent {
+    key_with_repeat(scancode, pressed, false, text)
+}
+
+fn key_with_repeat(scancode: u32, pressed: bool, repeat: bool, text: Option<&str>) -> WindowEvent {
     WindowEvent::Key {
         scancode,
         keysym: 0,
         pressed,
-        repeat: false,
+        repeat,
         text: text.map(str::to_owned),
         modifiers: KeyModifiers::default(),
     }
@@ -244,8 +248,15 @@ fn textbox_show_preserves_initial_text_utf16_cursor_and_editing() {
         run(&mut sm, &key(SCANCODE_BACKSPACE, true, None)),
         vec![sync("h", 1), pass(42, "h", false, 1)]
     );
+    let session = sm.text_input_session().expect("active textbox session");
     assert_eq!(
-        run(&mut sm, &WindowEvent::TextCommit("ello".to_owned())),
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session,
+                text: "ello".to_owned(),
+            }
+        ),
         vec![sync("hello", 5), pass(42, "hello", false, 5)]
     );
 }
@@ -339,6 +350,11 @@ fn pointer_reset_releases_only_held_buttons() {
         vec![btn(10.0, 20.0, false, 0)]
     );
     assert_eq!(run(&mut sm, &WindowEvent::PointerReset), []);
+    // next PointerMoved after PointerReset establishes a fresh baseline with zero delta
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 70.0, y: 50.0 }),
+        vec![mv(70.0, 50.0, 0.0, 0.0)]
+    );
     // held key was not released by PointerReset
     assert_eq!(
         run(&mut sm, &key(17, false, None)),
@@ -449,4 +465,123 @@ fn textbox_session_generation_advances_across_replacements_and_clears() {
     assert_ne!(g4, g3);
     sm.apply_textbox_command(TextBoxCommand::Hide);
     assert_eq!(sm.text_input_session(), None);
+}
+
+#[test]
+fn pointer_lock_changed_event_controls_motion_routing_in_order() {
+    let mut sm = InputStateMachine::default();
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 10.0, y: 20.0 }),
+        vec![mv(10.0, 20.0, 0.0, 0.0)]
+    );
+    assert_eq!(run(&mut sm, &WindowEvent::PointerLockChanged(true)), []);
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 99.0, y: 99.0 }),
+        []
+    );
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::PointerRelativeMoved { dx: 4.0, dy: -2.0 }
+        ),
+        vec![mv(10.0, 20.0, 4.0, -2.0)]
+    );
+    assert_eq!(run(&mut sm, &WindowEvent::PointerLockChanged(false)), []);
+    assert_eq!(
+        run(&mut sm, &WindowEvent::PointerMoved { x: 25.0, y: 30.0 }),
+        vec![mv(25.0, 30.0, 15.0, 10.0)]
+    );
+}
+
+#[test]
+fn stale_text_commit_rejected_and_single_line_strips_line_breaks() {
+    let mut sm = InputStateMachine::default();
+    sm.apply_textbox_command(show_box(1, "", false, false));
+    let s1 = sm.text_input_session().unwrap();
+
+    // single-line IME commit strips \r and \n; pure newline emits nothing
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "first\r\nsecond".to_owned(),
+            }
+        ),
+        vec![sync("firstsecond", 11), pass(1, "firstsecond", false, 11)]
+    );
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "\n\r".to_owned(),
+            }
+        ),
+        []
+    );
+
+    // switch to textbox B -> queued commit from A (s1) is ignored
+    sm.apply_textbox_command(show_box(2, "", true, false));
+    let s2 = sm.text_input_session().unwrap();
+    assert_ne!(s1, s2);
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "stale".to_owned(),
+            }
+        ),
+        []
+    );
+
+    // multiline textbox B accepts its own commit with line breaks intact
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s2,
+                text: "a\nb".to_owned(),
+            }
+        ),
+        vec![sync("a\nb", 3), pass(2, "a\nb", false, 3)]
+    );
+}
+
+#[test]
+fn held_key_repeats_do_not_cross_input_targets() {
+    let mut sm = InputStateMachine::default();
+
+    // press A in gameplay -> opens textbox -> repeat A must not insert into textbox
+    assert_eq!(
+        run(&mut sm, &key(30, true, Some("a"))),
+        vec![key_act(true, 30, 29)]
+    );
+    sm.apply_textbox_command(show_box(1, "", false, false));
+    assert_eq!(
+        run(&mut sm, &key_with_repeat(30, true, true, Some("a"))),
+        []
+    );
+    // releasing A still releases gameplay key
+    assert_eq!(
+        run(&mut sm, &key(30, false, None)),
+        vec![key_act(false, 30, 29)]
+    );
+
+    // press B in textbox -> repeat B works in same textbox -> close textbox -> repeat B ignored in gameplay
+    assert_eq!(
+        run(&mut sm, &key(48, true, Some("b"))),
+        vec![sync("b", 1), pass(1, "b", false, 1)]
+    );
+    assert_eq!(
+        run(&mut sm, &key_with_repeat(48, true, true, Some("b"))),
+        vec![sync("bb", 2), pass(1, "bb", false, 2)]
+    );
+    sm.apply_textbox_command(TextBoxCommand::Hide);
+    assert_eq!(
+        run(&mut sm, &key_with_repeat(48, true, true, Some("b"))),
+        []
+    );
+    assert_eq!(run(&mut sm, &key(48, false, None)), []);
 }

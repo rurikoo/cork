@@ -187,12 +187,14 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     modifiers,
                 });
                 if pressed {
-                    state.input.repeat.on_key_press(
-                        key,
-                        Instant::now(),
-                        state.input.repeat_rate,
-                        state.input.repeat_delay_ms,
-                    );
+                    if state.input.xkb.key_repeats(key) {
+                        state.input.repeat.on_key_press(
+                            key,
+                            Instant::now(),
+                            state.input.repeat_rate,
+                            state.input.repeat_delay_ms,
+                        );
+                    }
                 } else {
                     state.input.repeat.on_key_release(key);
                 }
@@ -248,14 +250,28 @@ impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
 impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        _locked: &ZwpLockedPointerV1,
+        locked: &ZwpLockedPointerV1,
         event: zwp_locked_pointer_v1::Event,
         (): &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if matches!(event, zwp_locked_pointer_v1::Event::Locked) {
-            state.input.hide_cursor();
+        if state.input.locked_pointer.as_ref() != Some(locked) {
+            return;
+        }
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                state.input.hide_cursor();
+                if !state.input.pointer_locked {
+                    state.input.pointer_locked = true;
+                    state.events.push(WindowEvent::PointerLockChanged(true));
+                }
+            }
+            zwp_locked_pointer_v1::Event::Unlocked if state.input.pointer_locked => {
+                state.input.pointer_locked = false;
+                state.events.push(WindowEvent::PointerLockChanged(false));
+            }
+            _ => {}
         }
     }
 }
@@ -281,9 +297,11 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.input.pending_commit = text.filter(|s| !s.is_empty());
             }
-            zwp_text_input_v3::Event::Done { .. } => {
-                if let Some(text) = state.input.pending_commit.take() {
-                    state.events.push(WindowEvent::TextCommit(text));
+            zwp_text_input_v3::Event::Done { serial } => {
+                let pending = state.input.pending_commit.take();
+                let session = state.input.resolve_text_input_done_serial(serial);
+                if let (Some(session), Some(text)) = (session, pending) {
+                    state.events.push(WindowEvent::TextCommit { session, text });
                 }
             }
             _ => {}

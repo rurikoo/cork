@@ -5,6 +5,8 @@ use super::xkb::{XkbContext, load_sym};
 use super::xkb_fallback::read_xkb_utf8;
 
 const XKB_COMPOSE_COMPILE_NO_FLAGS: u32 = 0;
+#[cfg(test)]
+const XKB_COMPOSE_FORMAT_TEXT_V1: u32 = 1;
 const XKB_COMPOSE_STATE_NO_FLAGS: u32 = 0;
 const XKB_COMPOSE_COMPOSING: u32 = 1;
 const XKB_COMPOSE_COMPOSED: u32 = 2;
@@ -22,6 +24,15 @@ struct XkbComposeState {
 
 type ComposeTableNewFromLocaleFn =
     unsafe extern "C" fn(*mut XkbContext, *const c_char, u32) -> *mut XkbComposeTable;
+#[cfg(test)]
+type ComposeTableNewFromBufferFn = unsafe extern "C" fn(
+    *mut XkbContext,
+    *const c_char,
+    usize,
+    *const c_char,
+    u32,
+    u32,
+) -> *mut XkbComposeTable;
 type ComposeTableUnrefFn = unsafe extern "C" fn(*mut XkbComposeTable);
 type ComposeStateNewFn = unsafe extern "C" fn(*mut XkbComposeTable, u32) -> *mut XkbComposeState;
 type ComposeStateUnrefFn = unsafe extern "C" fn(*mut XkbComposeState);
@@ -33,6 +44,8 @@ type ComposeStateResetFn = unsafe extern "C" fn(*mut XkbComposeState);
 
 pub(super) struct ComposeFns {
     table_new_from_locale: ComposeTableNewFromLocaleFn,
+    #[cfg(test)]
+    table_new_from_buffer: Option<ComposeTableNewFromBufferFn>,
     table_unref: ComposeTableUnrefFn,
     state_new: ComposeStateNewFn,
     state_unref: ComposeStateUnrefFn,
@@ -46,6 +59,8 @@ impl ComposeFns {
     pub(super) fn load(handle: *mut c_void) -> Option<Self> {
         Some(Self {
             table_new_from_locale: load_sym(handle, c"xkb_compose_table_new_from_locale")?,
+            #[cfg(test)]
+            table_new_from_buffer: load_sym(handle, c"xkb_compose_table_new_from_buffer"),
             table_unref: load_sym(handle, c"xkb_compose_table_unref")?,
             state_new: load_sym(handle, c"xkb_compose_state_new")?,
             state_unref: load_sym(handle, c"xkb_compose_state_unref")?,
@@ -76,8 +91,43 @@ impl XkbCompose {
     }
 
     #[cfg(test)]
-    pub(super) fn is_loaded(&self) -> bool {
-        !self.state.is_null()
+    pub(super) fn load_table_from_buffer(
+        &mut self,
+        fns: Option<&ComposeFns>,
+        ctx: *mut XkbContext,
+        rules: &[u8],
+    ) -> bool {
+        let Some(fns) = fns else {
+            return false;
+        };
+        let Some(new_from_buf) = fns.table_new_from_buffer else {
+            return false;
+        };
+        if ctx.is_null() {
+            return false;
+        }
+        let table = unsafe {
+            new_from_buf(
+                ctx,
+                rules.as_ptr().cast::<c_char>(),
+                rules.len(),
+                c"C".as_ptr(),
+                XKB_COMPOSE_FORMAT_TEXT_V1,
+                XKB_COMPOSE_COMPILE_NO_FLAGS,
+            )
+        };
+        if table.is_null() {
+            return false;
+        }
+        let state = unsafe { (fns.state_new)(table, XKB_COMPOSE_STATE_NO_FLAGS) };
+        if state.is_null() {
+            unsafe { (fns.table_unref)(table) };
+            return false;
+        }
+        self.destroy(Some(fns));
+        self.table = table;
+        self.state = state;
+        true
     }
 
     pub(super) fn ensure_init(&mut self, fns: Option<&ComposeFns>, ctx: *mut XkbContext) {

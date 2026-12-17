@@ -71,6 +71,7 @@ impl PointerState {
 pub(super) struct InputStateMachine {
     pointer: PointerState,
     pressed_keys: Vec<(u32, i32)>,
+    textbox_pressed_key: Option<(u32, u64)>,
     textbox: TextBoxSession,
 }
 
@@ -113,6 +114,9 @@ impl InputStateMachine {
                     dy: *dy,
                 });
             }
+            WindowEvent::PointerLockChanged(locked) => {
+                self.pointer.locked = *locked;
+            }
             WindowEvent::PointerButton { button, pressed } => {
                 if *pressed {
                     if !self.pointer.pressed_buttons.contains(button) {
@@ -136,14 +140,17 @@ impl InputStateMachine {
                     delta: *delta,
                 });
             }
-            WindowEvent::PointerReset => self.release_held_buttons(out),
+            WindowEvent::PointerReset => {
+                self.release_held_buttons(out);
+                self.pointer.has_position = false;
+            }
             WindowEvent::KeyboardReset => self.release_held_keys(out),
             WindowEvent::FocusChanged(false) => {
                 self.release_held_buttons(out);
                 self.release_held_keys(out);
             }
-            WindowEvent::TextCommit(text) => {
-                self.textbox.insert_str(text, out);
+            WindowEvent::TextCommit { session, text } => {
+                self.textbox.insert_committed(*session, text, out);
             }
             WindowEvent::Key {
                 scancode,
@@ -172,6 +179,7 @@ impl InputStateMachine {
     }
 
     fn release_held_keys(&mut self, out: &mut Vec<InputAction>) {
+        self.textbox_pressed_key = None;
         for (scancode, keycode) in self.pressed_keys.drain(..) {
             emit_key(out, false, scancode, keycode, false);
         }
@@ -186,23 +194,49 @@ impl InputStateMachine {
         modifiers: KeyModifiers,
         out: &mut Vec<InputAction>,
     ) {
-        if self.textbox.is_active() {
+        if let Some(session) = self.textbox.session_id() {
             if pressed {
+                if repeat {
+                    if self.textbox_pressed_key != Some((scancode, session)) {
+                        return;
+                    }
+                } else {
+                    self.textbox_pressed_key = Some((scancode, session));
+                }
                 if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
                     self.textbox.on_key_press(scancode, text, out);
                 }
-            } else if let Some(pos) = self.pressed_keys.iter().position(|&(sc, _)| sc == scancode) {
-                let (sc, keycode) = self.pressed_keys.remove(pos);
-                emit_key(out, false, sc, keycode, false);
+            } else {
+                if self
+                    .textbox_pressed_key
+                    .is_some_and(|(sc, _)| sc == scancode)
+                {
+                    self.textbox_pressed_key = None;
+                }
+                if let Some(pos) = self.pressed_keys.iter().position(|&(sc, _)| sc == scancode) {
+                    let (sc, keycode) = self.pressed_keys.remove(pos);
+                    emit_key(out, false, sc, keycode, false);
+                }
             }
             return;
         }
 
+        if !pressed
+            && self
+                .textbox_pressed_key
+                .is_some_and(|(sc, _)| sc == scancode)
+        {
+            self.textbox_pressed_key = None;
+        }
         let Some(keycode) = evdev_to_android_keycode(scancode) else {
             return;
         };
         if pressed {
-            if !self.pressed_keys.iter().any(|&(sc, _)| sc == scancode) {
+            let held = self.pressed_keys.iter().any(|&(sc, _)| sc == scancode);
+            if repeat && !held {
+                return;
+            }
+            if !held {
                 self.pressed_keys.push((scancode, keycode));
             }
             emit_key(out, true, scancode, keycode, repeat);

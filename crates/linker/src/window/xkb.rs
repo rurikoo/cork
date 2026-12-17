@@ -34,6 +34,7 @@ struct XkbFns {
     context_unref: unsafe extern "C" fn(*mut XkbContext),
     keymap_new_from_buffer:
         unsafe extern "C" fn(*mut XkbContext, *const c_char, usize, u32, u32) -> *mut XkbKeymap,
+    keymap_key_repeats: Option<unsafe extern "C" fn(*mut XkbKeymap, u32) -> c_int>,
     keymap_unref: unsafe extern "C" fn(*mut XkbKeymap),
     state_new: unsafe extern "C" fn(*mut XkbKeymap) -> *mut XkbStateRaw,
     state_unref: unsafe extern "C" fn(*mut XkbStateRaw),
@@ -71,6 +72,7 @@ fn xkb_fns() -> Option<&'static XkbFns> {
                     context_new: load_sym(handle, c"xkb_context_new")?,
                     context_unref: load_sym(handle, c"xkb_context_unref")?,
                     keymap_new_from_buffer: load_sym(handle, c"xkb_keymap_new_from_buffer")?,
+                    keymap_key_repeats: load_sym(handle, c"xkb_keymap_key_repeats"),
                     keymap_unref: load_sym(handle, c"xkb_keymap_unref")?,
                     state_new: load_sym(handle, c"xkb_state_new")?,
                     state_unref: load_sym(handle, c"xkb_state_unref")?,
@@ -122,8 +124,15 @@ impl XkbState {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_compose_loaded(&self) -> bool {
-        self.compose.is_loaded()
+    pub(crate) fn load_compose_table_for_test(&mut self, rules: &str) -> bool {
+        let Some(fns) = xkb_fns() else {
+            return false;
+        };
+        if self.ctx.is_null() {
+            self.ctx = unsafe { (fns.context_new)(XKB_CONTEXT_NO_FLAGS) };
+        }
+        self.compose
+            .load_table_from_buffer(fns.compose.as_ref(), self.ctx, rules.as_bytes())
     }
 
     pub(crate) fn modifiers(&self) -> KeyModifiers {
@@ -249,6 +258,15 @@ impl XkbState {
         for &chunk in keys_bytes.as_chunks::<4>().0 {
             self.update_fallback_modifier(u32::from_ne_bytes(chunk), true);
         }
+    }
+
+    pub(crate) fn key_repeats(&self, evdev_scancode: u32) -> bool {
+        if !self.keymap.is_null()
+            && let Some(key_repeats) = xkb_fns().and_then(|f| f.keymap_key_repeats)
+        {
+            return unsafe { key_repeats(self.keymap, evdev_scancode.saturating_add(8)) != 0 };
+        }
+        !is_modifier_scancode(evdev_scancode)
     }
 
     pub(crate) fn reset_compose(&mut self) {

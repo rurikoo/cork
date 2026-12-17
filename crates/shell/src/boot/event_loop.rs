@@ -84,6 +84,7 @@ pub(super) fn run_windowed_loop(
             break;
         }
         input.drain_textbox_commands(&handles.textbox_commands);
+        window.set_text_input_active(input.text_input_session());
         let mut events = window.dispatch_pending().map_err(|e| anyhow!("{e}"))?;
         events.extend(window.tick_repeat(Instant::now()));
         for event in &events {
@@ -124,8 +125,9 @@ pub(super) fn run_windowed_loop(
         }
         if sent_init {
             let requested = input.query_pointer_lock_requested();
-            let effective = window.set_pointer_locked(requested);
-            input.set_pointer_locked(effective);
+            if !window.set_pointer_locked(requested) {
+                input.set_pointer_locked(false);
+            }
         }
         window.set_text_input_active(input.text_input_session());
         if let Err(err) = window.flush() {

@@ -151,7 +151,7 @@ fn xkb_compose_dead_key_and_reset_when_available() {
         "  };\n",
         "  xkb_compatibility { interpret Any + AnyOf(all) { action = NoAction(); }; };\n",
         "  xkb_symbols {\n",
-        "    key <AE12> { [ dead_acute ] };\n",
+        "    key <AE12> { repeat = No, [ dead_acute ] };\n",
         "    key <AD03> { [ e ] };\n",
         "  };\n",
         "};\n\0",
@@ -166,7 +166,9 @@ fn xkb_compose_dead_key_and_reset_when_available() {
 
     let mut xkb = XkbState::new();
     xkb.load_keymap_fd(fd, keymap.len() as u32, KeymapFormat::XkbV1);
-    if !xkb.is_compose_loaded() {
+    assert!(!xkb.key_repeats(13));
+    assert!(xkb.key_repeats(18));
+    if !xkb.load_compose_table_for_test("<dead_acute> <e> : \"é\" eacute\n") {
         return;
     }
 
@@ -413,6 +415,7 @@ fn set_pointer_locked_requires_constraints_and_relative_pointer_manager() {
     input.pointer_constraints = None;
     input.relative_pointer_manager = Some(ZwpRelativePointerManagerV1::inert(backend));
     assert!(!input.set_pointer_locked(true, Some(&surface), &qh));
+    assert!(!input.pointer_lock_requested);
     assert!(!input.pointer_locked);
 }
 
@@ -420,15 +423,82 @@ fn set_pointer_locked_requires_constraints_and_relative_pointer_manager() {
 fn release_pointer_clears_pending_and_emits_reset() {
     let mut input = InputState::new();
     input.pointer_enter_serial = Some(7);
+    input.pointer_lock_requested = true;
+    input.pointer_locked = true;
     input.pending_pointer.push_motion(5.0, 6.0);
     let mut events = Vec::new();
     input.release_pointer(Some(&mut events));
-    assert_eq!(events, vec![WindowEvent::PointerReset]);
+    assert_eq!(
+        events,
+        vec![
+            WindowEvent::PointerLockChanged(false),
+            WindowEvent::PointerReset
+        ]
+    );
     assert_eq!(input.pointer_enter_serial, None);
+    assert!(!input.pointer_lock_requested);
+    assert!(!input.pointer_locked);
 
     let mut flushed = Vec::new();
     input.pending_pointer.flush_into(&mut flushed);
     assert_eq!(flushed, Vec::new());
+}
+
+#[test]
+fn text_input_done_serial_resolves_originating_session_and_resets_compose_on_switch() {
+    let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+    let conn = Connection::from_socket(client_sock).expect("wayland connection from socket");
+    let eq = conn.new_event_queue::<WaylandState>();
+    let qh = eq.handle();
+
+    let mut input = InputState::new();
+    // record commit 1 -> session 1, commit 2 -> session 2, commit 3 -> None
+    input.record_text_input_commit(Some(1));
+    input.record_text_input_commit(Some(2));
+    input.record_text_input_commit(None);
+
+    // stale Done for commit 1 resolves to session 1 (and stays valid for repeated Done on 1)
+    assert_eq!(input.resolve_text_input_done_serial(1), Some(1));
+    assert_eq!(input.resolve_text_input_done_serial(1), Some(1));
+    // Done for commit 2 prunes 1 and resolves to session 2
+    assert_eq!(input.resolve_text_input_done_serial(2), Some(2));
+    assert_eq!(input.resolve_text_input_done_serial(1), None);
+    // Done for commit 3 (disable) resolves to None
+    assert_eq!(input.resolve_text_input_done_serial(3), None);
+
+    // changing textbox session stops active key repeat and resets compose state
+    let t0 = Instant::now();
+    input.repeat.on_key_press(30, t0, 25, 400);
+    input.set_text_input_active(Some(1), &qh);
+    assert_eq!(input.repeat, KeyRepeatState::Idle);
+
+    if is_libxkbcommon_loaded() {
+        let keymap = concat!(
+            "xkb_keymap {\n",
+            "  xkb_keycodes { <AE12> = 21; <AD03> = 26; };\n",
+            "  xkb_types { type \"ONE_LEVEL\" { modifiers = None; level_name[Level1] = \"Any\"; }; };\n",
+            "  xkb_compatibility { interpret Any + AnyOf(all) { action = NoAction(); }; };\n",
+            "  xkb_symbols { key <AE12> { [ dead_acute ] }; key <AD03> { [ e ] }; };\n",
+            "};\n\0",
+        );
+        let raw_fd = unsafe { libc::memfd_create(c"cork-xkb-switch".as_ptr(), libc::MFD_CLOEXEC) };
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        file.write_all(keymap.as_bytes()).unwrap();
+        input
+            .xkb
+            .load_keymap_fd(file.into(), keymap.len() as u32, KeymapFormat::XkbV1);
+        if input
+            .xkb
+            .load_compose_table_for_test("<dead_acute> <e> : \"é\" eacute\n")
+        {
+            assert_eq!(input.xkb.translate_key_press(13), (0xfe51, None));
+            input.set_text_input_active(Some(2), &qh);
+            assert_eq!(
+                input.xkb.translate_key_press(18),
+                ('e' as u32, Some("e".to_string()))
+            );
+        }
+    }
 }
 
 #[test]

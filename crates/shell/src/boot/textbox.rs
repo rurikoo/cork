@@ -42,8 +42,17 @@ impl ActiveTextBox {
         if !self.editable || s.is_empty() {
             return;
         }
-        self.text.insert_str(self.cursor_byte, s);
-        self.cursor_byte += s.len();
+        if !self.multiline && s.contains(['\r', '\n']) {
+            let filtered: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            if filtered.is_empty() {
+                return;
+            }
+            self.text.insert_str(self.cursor_byte, &filtered);
+            self.cursor_byte += filtered.len();
+        } else {
+            self.text.insert_str(self.cursor_byte, s);
+            self.cursor_byte += s.len();
+        }
         self.emit_sync(out);
         self.emit_pass(false, out);
     }
@@ -127,12 +136,10 @@ impl TextBoxSession {
         self.active.as_ref().map(|tb| tb.generation)
     }
 
-    pub(super) fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
-    pub(super) fn insert_str(&mut self, s: &str, out: &mut Vec<InputAction>) {
-        if let Some(tb) = &mut self.active {
+    pub(super) fn insert_committed(&mut self, session: u64, s: &str, out: &mut Vec<InputAction>) {
+        if let Some(tb) = &mut self.active
+            && tb.generation == session
+        {
             tb.insert_str(s, out);
         }
     }

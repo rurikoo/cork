@@ -33,6 +33,7 @@ pub enum WindowEvent {
         dx: f32,
         dy: f32,
     },
+    PointerLockChanged(bool),
     PointerButton {
         button: MouseButton,
         pressed: bool,
@@ -50,5 +51,8 @@ pub enum WindowEvent {
         modifiers: KeyModifiers,
     },
     KeyboardReset,
-    TextCommit(String),
+    TextCommit {
+        session: u64,
+        text: String,
+    },
 }
