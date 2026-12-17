@@ -56,7 +56,9 @@ pub fn boot_roblox(
     let handles = setup_roblox_jni(loader.vm().vm(), cfg)
         .map_err(|e| anyhow!("failed to register Roblox pseudo-JNI classes: {e}"))?;
 
-    if let Some(offset) = linker::elf::find_textbox_hide_offset(roblox_so) {
+    if window.is_some()
+        && let Some(offset) = linker::elf::find_textbox_hide_offset(roblox_so)
+    {
         handles.textbox_hide_offset.store(offset, Ordering::Release);
         if debug {
             println!("[boot] detected RBX::TextBox native-overlay hide offset 0x{offset:x}");

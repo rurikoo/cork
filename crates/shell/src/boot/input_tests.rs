@@ -635,4 +635,43 @@ fn game_text_input_selection_sets_cursor_and_replaces_range() {
         ),
         vec![sync("aXd", 2), pass(0, "aXd", false, 2)]
     );
+
+    // Left/Right on a nonempty selection collapse to the corresponding endpoint before stepping
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged {
+        text: "abcd".to_owned(),
+        selection_utf16: Some((1, 3)),
+    });
+    assert_eq!(
+        run(&mut sm, &key(SCANCODE_LEFT, true, None)),
+        vec![sync("abcd", 1)]
+    );
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "X".to_owned(),
+            }
+        ),
+        vec![sync("aXbcd", 2), pass(0, "aXbcd", false, 2)]
+    );
+
+    sm.apply_textbox_command(TextBoxCommand::LuaTextChanged {
+        text: "abcd".to_owned(),
+        selection_utf16: Some((1, 3)),
+    });
+    assert_eq!(
+        run(&mut sm, &key(SCANCODE_RIGHT, true, None)),
+        vec![sync("abcd", 3)]
+    );
+    assert_eq!(
+        run(
+            &mut sm,
+            &WindowEvent::TextCommit {
+                session: s1,
+                text: "X".to_owned(),
+            }
+        ),
+        vec![sync("abcXd", 4), pass(0, "abcXd", false, 4)]
+    );
 }

@@ -130,12 +130,22 @@ impl ActiveTextBox {
                 }
             }
             SCANCODE_LEFT => {
-                let pos = prev_char_boundary(&self.text, self.cursor_byte);
+                let (start, end) = self.selection_range();
+                let pos = if start == end {
+                    prev_char_boundary(&self.text, self.cursor_byte)
+                } else {
+                    start
+                };
                 self.set_collapsed_cursor(pos);
                 self.emit_sync(out);
             }
             SCANCODE_RIGHT => {
-                let pos = next_char_boundary(&self.text, self.cursor_byte);
+                let (start, end) = self.selection_range();
+                let pos = if start == end {
+                    next_char_boundary(&self.text, self.cursor_byte)
+                } else {
+                    end
+                };
                 self.set_collapsed_cursor(pos);
                 self.emit_sync(out);
             }
