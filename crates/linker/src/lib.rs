@@ -3,13 +3,14 @@
 pub mod elf;
 pub mod resolver;
 pub mod shims;
+pub mod window;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use jni::JniVm;
+use jni::{JniVm, WindowMetrics};
 use melon::{Library, Linker, OpenFlags};
 use resolver::SymbolResolver;
 
@@ -45,6 +46,16 @@ impl AndroidLoader {
     /// configure the active Android ABI reported via system properties
     pub fn set_abi(&self, abi: String) {
         shims::set_abi(abi);
+    }
+
+    /// switch between headless pbuffer and wayland window surfaces
+    pub fn set_headless_surface(&self, headless: bool) {
+        shims::set_headless_surface(headless);
+    }
+
+    /// register a headless native window using shared metrics
+    pub fn register_headless_window(&self, metrics: Arc<WindowMetrics>) {
+        window::register_headless_window(metrics);
     }
 
     /// set search directories for android bionic library resolution

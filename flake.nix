@@ -61,6 +61,9 @@
             pkgs.pango
             pkgs.graphene
             pkgs.gtk4
+            pkgs.wayland
+            pkgs.libxkbcommon
+            pkgs.libglvnd
           ];
 
           src = lib.cleanSource ./.;
@@ -70,7 +73,21 @@
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-          crate = craneLib.buildPackage (commonArgs // { inherit cargoArtifacts; });
+          crate = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              postFixup = ''
+                patchelf --add-rpath "${
+                  lib.makeLibraryPath [
+                    pkgs.libglvnd
+                    pkgs.wayland
+                    pkgs.libxkbcommon
+                  ]
+                }" "$out/bin/cork"
+              '';
+            }
+          );
 
           treefmtEval = treefmt-nix.lib.evalModule pkgs ./treefmt.nix;
 
@@ -143,8 +160,11 @@
 
             env = {
               RUST_BACKTRACE = "1";
-              # runtime libraries for gui/graphics crates, uncomment and extend if needed:
-              # LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon pkgs.vulkan-loader ];
+              LD_LIBRARY_PATH = lib.makeLibraryPath [
+                pkgs.libglvnd
+                pkgs.wayland
+                pkgs.libxkbcommon
+              ];
             }
             // lib.optionalAttrs useMold {
               CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";

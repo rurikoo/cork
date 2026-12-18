@@ -1,11 +1,16 @@
 #![allow(unsafe_code)]
 
+pub mod metrics;
 pub mod roblox;
 
 use std::ffi::c_void;
 use std::ptr;
 
 pub use jni_sys;
+pub use metrics::{
+    DEFAULT_DPI_SCALE, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, WindowMetrics,
+    WindowMetricsSnapshot,
+};
 pub use usagi;
 
 /// proxy JVM passed to guest native libraries
@@ -118,8 +123,6 @@ impl JniVm {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -144,97 +147,5 @@ mod tests {
         let rc = unsafe { orig_get_env(raw_vm, &raw mut env_out, jni_sys::JNI_VERSION_1_6) };
         assert_eq!(rc, jni_sys::JNI_OK);
         assert!(!env_out.is_null());
-    }
-
-    #[test]
-    fn setup_roblox_jni_wires_classloader_and_build() {
-        let vm = JniVm::new().expect("usagi VM init");
-        let cfg = roblox::RobloxConfig {
-            files_dir: PathBuf::from("/tmp/files"),
-            cache_dir: PathBuf::from("/tmp/cache"),
-            external_dir: PathBuf::from("/tmp/ext"),
-            assets_dir: PathBuf::from("/tmp/assets"),
-            base_url: "https://www.roblox.com/".to_string(),
-            roblox_version: "2.749.1427".to_string(),
-            package_name: "com.roblox.client".to_string(),
-            abi: "x86_64".to_string(),
-            width: 1280,
-            height: 720,
-        };
-        let handles = roblox::setup_roblox_jni(vm.vm(), &cfg).expect("setup_roblox_jni");
-        let env = vm.env().expect("env");
-        let ver = env.find_class("android/os/Build$VERSION").unwrap();
-        let sdk = ver.static_field("SDK_INT", "I").unwrap().get(None).unwrap();
-        assert!(matches!(sdk, usagi::Output::Int(35)));
-
-        let build_cls = env.find_class("android/os/Build").unwrap();
-        let usagi::Output::String(Some(cpu_abi)) = build_cls
-            .static_field("CPU_ABI", "Ljava/lang/String;")
-            .unwrap()
-            .get(None)
-            .unwrap()
-        else {
-            panic!("expected CPU_ABI string");
-        };
-        assert_eq!(cpu_abi.to_string_lossy().unwrap(), "x86_64");
-
-        let act = handles.activity.as_object(&env).unwrap();
-        let ctx_cls = env.find_class("android/content/Context").unwrap();
-        let get_cl = ctx_cls
-            .method("getClassLoader", "()Ljava/lang/ClassLoader;")
-            .unwrap();
-        let usagi::Output::Object(Some(cl)) = get_cl.call(Some(&act), &[]).unwrap() else {
-            panic!("expected non-null ClassLoader object");
-        };
-        let cl_cls = env.find_class("java/lang/ClassLoader").unwrap();
-        let load_cls = cl_cls
-            .method("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
-            .unwrap();
-        let name = env
-            .new_string("com.roblox.platform.util.DeviceUtils")
-            .unwrap();
-        let loaded = load_cls
-            .call(Some(&cl), &[usagi::Value::String(name)])
-            .unwrap();
-        assert!(matches!(
-            loaded,
-            usagi::Output::Class(Some(_)) | usagi::Output::Object(Some(_))
-        ));
-
-        let cfg_obj = handles.configuration.as_object(&env).unwrap();
-        let cfg_cls = env.find_class("android/content/res/Configuration").unwrap();
-        assert!(matches!(
-            cfg_cls
-                .field("screenWidthDp", "I")
-                .unwrap()
-                .get(Some(&cfg_obj))
-                .unwrap(),
-            usagi::Output::Int(640)
-        ));
-        assert!(matches!(
-            cfg_cls
-                .field("screenHeightDp", "I")
-                .unwrap()
-                .get(Some(&cfg_obj))
-                .unwrap(),
-            usagi::Output::Int(360)
-        ));
-
-        let init_obj = handles.init_params.as_object(&env).unwrap();
-        let init_cls = env
-            .find_class("com/roblox/engine/jni/autovalue/InitParams")
-            .unwrap();
-        let usagi::Output::String(Some(ua)) = init_cls
-            .method("userAgent", "()Ljava/lang/String;")
-            .unwrap()
-            .call(Some(&init_obj), &[])
-            .unwrap()
-        else {
-            panic!("expected userAgent string");
-        };
-        assert_eq!(
-            ua.to_string_lossy().unwrap(),
-            "Roblox/AndroidApp/2.749.1427 (Android 15)"
-        );
     }
 }

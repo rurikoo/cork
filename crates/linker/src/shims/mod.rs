@@ -74,9 +74,12 @@ mod pthread;
 mod stubs;
 mod sysconf;
 
-pub use android::{poll_thread_looper, prepare_thread_looper, set_assets_dir};
+pub use android::{
+    ALOOPER_EVENT_INPUT, LooperCallback, add_thread_looper_fd, poll_thread_looper,
+    prepare_thread_looper, remove_thread_looper_fd, set_assets_dir,
+};
 pub use bionic::set_abi;
-pub use egl::egl_swap_count;
+pub use egl::{egl_swap_count, is_headless_surface, set_headless_surface};
 
 #[must_use]
 pub fn libc_shims() -> SymTable {
