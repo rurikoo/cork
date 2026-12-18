@@ -11,6 +11,9 @@ jni.workspace = true
 jni-sys.workspace = true
 libc.workspace = true
 melon.workspace = true
+wayland-client.workspace = true
+wayland-egl.workspace = true
+wayland-protocols.workspace = true
 
 [lints]
 workspace = true

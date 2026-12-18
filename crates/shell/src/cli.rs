@@ -28,15 +28,39 @@ pub fn build_cli() -> Command {
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(
-            arg!(--"run-secs" <SECS> "Seconds to keep Roblox engine running in headless mode")
+            arg!(--"run-secs" <SECS> "Seconds to keep Roblox engine running (default: 5 in --headless, unlimited when windowed)")
                 .required(false)
-                .default_value("5")
                 .value_parser(value_parser!(u64)),
         )
-        .arg(arg!(--headless "Run without GTK4 shell window (default)").action(ArgAction::SetTrue))
         .arg(
-            arg!(--gui "Launch placeholder GTK4 shell window after boot")
-                .action(ArgAction::SetTrue)
-                .conflicts_with("headless"),
+            arg!(--headless "Run headless with an offscreen EGL pbuffer instead of opening a Wayland window")
+                .action(ArgAction::SetTrue),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_defaults_to_windowed_without_timeout() {
+        let m = build_cli().try_get_matches_from(["cork"]).unwrap();
+        assert!(!m.get_flag("headless"));
+        assert_eq!(m.get_one::<u64>("run-secs").copied(), None);
+    }
+
+    #[test]
+    fn cli_parses_headless_and_run_secs() {
+        let m = build_cli()
+            .try_get_matches_from(["cork", "--headless", "--run-secs", "12"])
+            .unwrap();
+        assert!(m.get_flag("headless"));
+        assert_eq!(m.get_one::<u64>("run-secs").copied(), Some(12));
+
+        let m = build_cli()
+            .try_get_matches_from(["cork", "--run-secs", "3"])
+            .unwrap();
+        assert!(!m.get_flag("headless"));
+        assert_eq!(m.get_one::<u64>("run-secs").copied(), Some(3));
+    }
 }
