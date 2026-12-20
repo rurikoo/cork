@@ -8,7 +8,7 @@
 
 # <img src=".github/icons/ferris.svg" height="38" align="top" /> cork
 
-[![CI](https://github.com/tachy0nnn/cork/actions/workflows/ci.yml/badge.svg)](https://github.com/tachy0nnn/cork/actions/workflows/ci.yml)
+[![CI](https://github.com/rurikoo/cork/actions/workflows/ci.yml/badge.svg)](https://github.com/rurikoo/cork/actions/workflows/ci.yml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
 An experimental Roblox runtime for Linux that uses the official Android APK as its client and translates it to run on Linux.
