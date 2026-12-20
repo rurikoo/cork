@@ -16,7 +16,7 @@ The repository ships a [Nix flake](flake.nix) that provides everything needed fo
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/tachy0nnn/cork.git
+git clone https://github.com/rurikoo/cork.git
 cd cork
 ```
 
@@ -31,7 +31,7 @@ The result is placed in `./result/bin/`.
 To build straight from GitHub without cloning, use this command:
 
 ```bash
-nix build 'git+https://github.com/tachy0nnn/cork'
+nix build 'git+https://github.com/rurikoo/cork'
 ```
 
 ## Building with Cargo
@@ -65,7 +65,7 @@ sudo dnf install git gcc gcc-c++ cmake gtk4-devel openssl-devel pkg-config
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/tachy0nnn/cork.git
+git clone https://github.com/rurikoo/cork.git
 cd cork
 ```
 
