@@ -23,7 +23,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          EXCLUDE: '(^|/)(Cargo\.lock|flake\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|^third_party/'
+          EXCLUDE: '(^|/)(Cargo\.lock|flake\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$'
           XS_MAX: 10
           S_MAX: 50
           M_MAX: 200

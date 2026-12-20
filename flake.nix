@@ -3,7 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    self.submodules = true;
 
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
