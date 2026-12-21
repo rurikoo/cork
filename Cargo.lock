@@ -1484,7 +1484,7 @@ dependencies = [
 [[package]]
 name = "melon"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/rurikoo/melon#35f528a6c001beaf5a0482862ed7b589a0d2309a"
+source = "git+https://github.com/rurikoo/melon#2874e7a2f7ca237fbb3c18fa8b98b3c982bf41e5"
 dependencies = [
  "cmake",
 ]
@@ -1507,7 +1507,7 @@ dependencies = [
 [[package]]
 name = "miko"
 version = "0.1.0"
-source = "git+https://github.com/rurikoo/miko#ca696672bbda7072e0d96611ad2a4ebd50da65e9"
+source = "git+https://github.com/rurikoo/miko#9a34645b9b79805ec6e89f6d544815604ece9420"
 dependencies = [
  "gpapi",
  "reqwest",
@@ -2731,7 +2731,7 @@ dependencies = [
 [[package]]
 name = "usagi"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/rurikoo/usagi#4237f3b8e5eafb04c325dfef8357820efd7237e4"
+source = "git+https://github.com/rurikoo/usagi#104508dfec4c64ce58c040b8429487f95fbe16af"
 dependencies = [
  "cmake",
  "jni-sys",
