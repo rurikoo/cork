@@ -11,7 +11,7 @@ name = "cork"
 path = "src/main.rs"
 
 [features]
-default = ["gui", "miko"]
+default = ["miko"]
 gui = ["dep:gtk4"]
 miko = ["runtime/miko"]
 jnivm-trace = ["jni/jnivm-trace"]

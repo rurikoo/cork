@@ -168,7 +168,7 @@ pub fn symbols() -> SymTable {
         },
         stub zero => [
             "__cxa_atexit", "__cxa_finalize", "__register_atfork",
-            "__gcov_dump", "__gcov_flush", "pthread_atfork", "__libc_init",
+            "__gcov_dump", "__gcov_flush", "__libc_init",
             "ZSTD_trace_compress_begin", "ZSTD_trace_compress_end",
             "ZSTD_trace_decompress_begin", "ZSTD_trace_decompress_end",
         ],

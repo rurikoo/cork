@@ -2,7 +2,7 @@ mod apk;
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -82,11 +82,8 @@ fn run() -> Result<ExitCode> {
         .map_err(|err| anyhow::anyhow!("failed to initialize melon/usagi loader: {err}"))?;
     loader.set_headless_surface(headless);
 
-    let shims_dir =
-        runtime::setup_system_shims(&config_path).unwrap_or_else(|_| config_path.join("shims"));
-    let search_path = format!("{}:{}", shims_dir.display(), lib_dir.display());
     let dir_unresolved = loader
-        .set_search_path(Path::new(&search_path))
+        .set_search_path(&lib_dir)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
 
     if debug {
@@ -95,7 +92,7 @@ fn run() -> Result<ExitCode> {
             loader.vm().java_vm().unwrap_or(std::ptr::null_mut()),
             loader.vm().jni_env().unwrap_or(std::ptr::null_mut()),
         );
-        println!("[dbg] melon search path: {search_path}");
+        println!("[dbg] melon search path: {}", lib_dir.display());
         if !dir_unresolved.is_empty() {
             println!(
                 "[dbg] unresolved symbols across dir ({}): {:?}",

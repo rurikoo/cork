@@ -52,7 +52,7 @@ fn sem_invalid() -> c_int {
 pub fn symbols() -> SymTable {
     shims! {
         fn "pthread_mutexattr_init"(a: *mut c_long) -> c_int { if a.is_null() { libc::EINVAL } else { unsafe { *a = 0 }; 0 } },
-        stub zero => ["pthread_mutexattr_destroy", "pthread_condattr_destroy"],
+        stub zero => ["pthread_mutexattr_destroy", "pthread_condattr_destroy", "pthread_atfork"],
         fn "pthread_mutexattr_settype"(a: *mut c_long, k: c_int) -> c_int { if a.is_null() { libc::EINVAL } else { unsafe { *a = c_long::from(k & 3) }; 0 } },
         fn "pthread_mutex_init"(m: *mut c_void, a: *const c_long) -> c_int {
             let kind = if a.is_null() { libc::PTHREAD_MUTEX_NORMAL } else { bionic_mutex_kind(unsafe { *a }) };

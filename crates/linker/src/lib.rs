@@ -132,20 +132,6 @@ impl AndroidLoader {
         self.invoke_jni_onload(onload)
     }
 
-    /// load an android native library (.so) and invoke its `JNI_OnLoad`
-    pub fn load_library(&self, path: &Path) -> Result<i32, String> {
-        let _ = self
-            .resolver
-            .scan_and_resolve_file(path)
-            .map_err(|e| format!("melon symbol relocation failed: {e}"))?;
-        let lib = unsafe { self.linker.open(path, OpenFlags::NOW | OpenFlags::GLOBAL) }
-            .map_err(|e| format!("melon failed to load {}: {e}", path.display()))?;
-        let onload = unsafe { lib.symbol("JNI_OnLoad").ok() };
-        let ver = self.invoke_jni_onload(onload)?;
-        self.loaded.lock().unwrap().push(lib);
-        Ok(ver)
-    }
-
     /// look up a raw symbol address in a loaded library by index
     pub fn get_symbol(&self, idx: usize, name: &str) -> Result<*mut c_void, String> {
         let loaded = self.loaded.lock().unwrap();
