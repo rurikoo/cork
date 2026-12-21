@@ -257,15 +257,14 @@ pub(super) fn register_game_text_input(
         "(Lcom/google/androidgamesdk/gametextinput/State;)V",
         move |_, _, args| {
             let (text, selection_utf16) = match args.first() {
-                Some(Value::Object(obj)) => obj
-                    .downcast_ref::<GameTextStateData>()
-                    .map(|d| {
+                Some(Value::Object(obj)) => {
+                    obj.downcast_ref::<GameTextStateData>().map_or_default(|d| {
                         (
                             d.text.clone(),
                             normalize_selection_utf16(d.selection_start, d.selection_end),
                         )
                     })
-                    .unwrap_or_default(),
+                }
                 _ => (String::new(), None),
             };
             let active = if let Ok(mut guard) = b.lock() {

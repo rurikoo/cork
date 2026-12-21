@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["miko"]
-miko = ["dep:miko", "dep:reqwest"]
+miko = ["dep:miko", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
 directories.workspace = true
@@ -16,6 +16,7 @@ zip.workspace = true
 crc32fast.workspace = true
 miko = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [lints]
 workspace = true

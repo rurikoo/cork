@@ -8,6 +8,19 @@ use zip::ZipArchive;
 #[cfg(feature = "miko")]
 pub use miko;
 
+#[cfg(feature = "miko")]
+pub fn download_apk(
+    package: &str,
+    source: miko::DeviceSource<'_>,
+    out_dir: &Path,
+) -> miko::Result<Vec<PathBuf>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(miko::Error::Io)?;
+    rt.block_on(miko::download_apk(package, source, out_dir))
+}
+
 pub fn initialize_config_dir() -> io::Result<PathBuf> {
     if let Some(proj_dirs) = ProjectDirs::from("owo", "cork", "cork") {
         let config_dir = proj_dirs.config_dir();
