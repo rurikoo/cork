@@ -30,6 +30,7 @@ crc32fast = "1.5.2"
 libc = "0.2.190"
 jni-sys = "0.4.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["socks"] }
+tokio = { version = "1", features = ["rt"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = [
@@ -42,9 +43,6 @@ miko = { git = "https://github.com/rurikoo/miko" }
 usagi = { git = "https://github.com/rurikoo/usagi" }
 jni = { path = "crates/jni" }
 linker = { path = "crates/linker" }
-runtime = { path = "crates/runtime" }
-shell = { path = "crates/shell" }
-update = { path = "crates/update" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

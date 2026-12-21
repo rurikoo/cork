@@ -58,7 +58,7 @@ fn getaddrinfo_translates_bionic_flags_and_eai_codes() {
     assert_eq!(rc, BIONIC_EAI_BADFLAGS);
 
     let msg = unsafe { CStr::from_ptr(bionic_gai_strerror(BIONIC_EAI_BADFLAGS)) };
-    assert!(!msg.to_bytes().is_empty());
+    assert_ne!(msg.to_bytes(), []);
 }
 
 #[test]
@@ -70,11 +70,7 @@ fn strerror_r_uses_xsi_abi() {
         unsafe { strerror_r_fn(libc::EINVAL, buf.as_mut_ptr(), buf.len()) },
         0
     );
-    assert!(
-        !unsafe { CStr::from_ptr(buf.as_ptr()) }
-            .to_bytes()
-            .is_empty()
-    );
+    assert_ne!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes(), []);
 }
 
 #[test]

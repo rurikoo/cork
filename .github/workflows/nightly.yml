@@ -28,7 +28,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
         run: |
-          last=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
+            --jq '[.[] | select(.tag_name | startswith("nightly-"))][0].target_commitish // ""' 2>/dev/null || true)
           if [ "$EVENT" = "schedule" ] && [ "$last" = "$GITHUB_SHA" ]; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "no new commits since the last nightly ($GITHUB_SHA), skipping"
@@ -79,12 +80,12 @@ jobs:
           tar -czvf cork-nightly-linux-x86_64.tar.gz -C staging .
           sha256sum cork-nightly-linux-x86_64.tar.gz > cork-nightly-linux-x86_64.tar.gz.sha256
 
-      - name: Publish rolling prerelease
+      - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete nightly --cleanup-tag --yes || true
-          gh release create nightly \
+          tag="nightly-$(date -u +%F)-${GITHUB_SHA:0:7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" \
             cork-nightly-linux-x86_64.tar.gz \
             cork-nightly-linux-x86_64.tar.gz.sha256 \
             --prerelease \

@@ -128,11 +128,14 @@ fn ensure_roblox_apks(config_dir: &Path, abi: &str) -> Result<Vec<PathBuf>> {
             Some(sec) => runtime::miko::DeviceSource::File {
                 path: &props_file,
                 section: sec,
+                arch: arch_override,
             },
             None => runtime::miko::DeviceSource::Builtin(profile),
         };
         stage_and_replace_apks(config_dir, &pkg_dir, abi, |stage_root| {
-            runtime::miko::download_apk(ROBLOX_PKG, source, arch_override, stage_root)
+            runtime::download_apk(ROBLOX_PKG, source, stage_root)
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
         })?;
         apks = find_apks(&pkg_dir);
     }
