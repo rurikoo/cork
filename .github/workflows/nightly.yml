@@ -84,7 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="nightly-$(date -u +%F)-${GITHUB_SHA:0:7}"
+          tag="nightly-$(date -u +%F)-${GITHUB_SHA:0:7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" \
             cork-nightly-linux-x86_64.tar.gz \
             cork-nightly-linux-x86_64.tar.gz.sha256 \
