@@ -19,6 +19,7 @@ jnivm-trace = ["jni/jnivm-trace"]
 [dependencies]
 clap.workspace = true
 gtk4 = { workspace = true, optional = true }
+libc.workspace = true
 runtime = { path = "../runtime", default-features = false }
 linker.workspace = true
 jni.workspace = true

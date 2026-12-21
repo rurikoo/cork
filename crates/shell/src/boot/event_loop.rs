@@ -9,6 +9,7 @@ use linker::window::{WaylandWindow, WindowEvent};
 use super::DEFAULT_HEADLESS_RUN_SECS;
 use super::input::InputBridge;
 use super::lifecycle::GameActivityLifecycle;
+use super::signal::{ShutdownSignalGuard, shutdown_requested};
 
 const WAYLAND_LOOPER_IDENT: c_int = 1001;
 
@@ -76,10 +77,16 @@ pub(super) fn run_windowed_loop(
     let mut reconciled_initial_focus = window.is_focused();
     let wl_ready = AtomicBool::new(false);
     let wl_fd_guard = LooperFdGuard::attach(window.fd(), &wl_ready)?;
+    let signal_guard = ShutdownSignalGuard::install();
     let mut close_requested = false;
     let mut disconnected = false;
+    let mut interrupted = false;
 
     loop {
+        if shutdown_requested() {
+            interrupted = true;
+            break;
+        }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
@@ -141,6 +148,11 @@ pub(super) fn run_windowed_loop(
         let repeat_timeout = window.next_repeat_timeout(Instant::now());
         let timeout_ms =
             next_poll_timeout_ms(started, deadline, fallback, sent_init, repeat_timeout);
+        if shutdown_requested() {
+            drop(read_guard);
+            interrupted = true;
+            break;
+        }
         wl_ready.store(false, Ordering::Release);
         linker::shims::poll_thread_looper(timeout_ms);
         if wl_ready.load(Ordering::Acquire) {
@@ -155,10 +167,13 @@ pub(super) fn run_windowed_loop(
     }
 
     drop(wl_fd_guard);
+    // restore default signal handlers before teardown so a second Ctrl+C aborts a wedged shutdown
+    drop(signal_guard);
     lifecycle.shutdown(debug);
 
     if !close_requested
         && !disconnected
+        && !interrupted
         && let Some(secs) = run_secs
     {
         anyhow::ensure!(sent_init, "InitParams were not sent within {secs}s");
@@ -181,14 +196,18 @@ pub(super) fn run_headless_loop(
     let mut sent_init = false;
     let secs = run_secs.unwrap_or(DEFAULT_HEADLESS_RUN_SECS);
     let dl = deadline.expect("headless run always has deadline");
+    let signal_guard = ShutdownSignalGuard::install();
 
-    while Instant::now() < dl {
+    while Instant::now() < dl && !shutdown_requested() {
         if !sent_init {
             let requested = handles.bootstrap_requested.lock().is_ok_and(|g| *g);
             if requested || started.elapsed() >= fallback {
                 push_init(requested);
                 sent_init = true;
             }
+        }
+        if shutdown_requested() {
+            break;
         }
         let remaining_ms = dl
             .saturating_duration_since(Instant::now())
@@ -197,8 +216,12 @@ pub(super) fn run_headless_loop(
         linker::shims::poll_thread_looper(remaining_ms.max(1));
     }
 
+    let interrupted = shutdown_requested();
+    drop(signal_guard);
     lifecycle.shutdown(debug);
-    anyhow::ensure!(sent_init, "InitParams were not sent within {secs}s");
+    if !interrupted {
+        anyhow::ensure!(sent_init, "InitParams were not sent within {secs}s");
+    }
 
     if debug {
         let swaps = linker::shims::egl_swap_count();

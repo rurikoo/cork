@@ -7,6 +7,7 @@ mod input_state;
 mod input_tests;
 mod keymap;
 mod lifecycle;
+mod signal;
 mod startup;
 #[cfg(test)]
 mod tests;

@@ -191,3 +191,104 @@ fn game_activity_lifecycle_drop_runs_shutdown_with_handle_only_callbacks() {
         ]
     );
 }
+
+#[test]
+fn headless_loop_runs_lifecycle_shutdown_on_sigterm() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use jni::roblox::{RobloxConfig, setup_roblox_jni};
+    use jni::{JniVm, WindowMetrics};
+
+    static SIG_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn on_focus(_: *mut JNIEnv, _: jobject, _: jlong, focused: jboolean) {
+        SIG_EVENTS
+            .lock()
+            .unwrap()
+            .push(if focused { "focus:1" } else { "focus:0" });
+    }
+    unsafe extern "C" fn on_surf_destroyed(_: *mut JNIEnv, _: jobject, _: jlong) {
+        SIG_EVENTS.lock().unwrap().push("surf_destroyed");
+    }
+    unsafe extern "C" fn on_pause(_: *mut JNIEnv, _: jobject, _: jlong) {
+        SIG_EVENTS.lock().unwrap().push("pause");
+    }
+    unsafe extern "C" fn on_stop(_: *mut JNIEnv, _: jobject, _: jlong) {
+        SIG_EVENTS.lock().unwrap().push("stop");
+    }
+    unsafe extern "C" fn on_terminate(_: *mut JNIEnv, _: jobject, _: jlong) {
+        SIG_EVENTS.lock().unwrap().push("terminate");
+    }
+
+    let _sig_lock = super::signal::SIGNAL_TEST_LOCK.lock().unwrap();
+    SIG_EVENTS.lock().unwrap().clear();
+
+    let vm = JniVm::new().unwrap();
+    let cfg = RobloxConfig {
+        files_dir: PathBuf::from("/tmp"),
+        cache_dir: PathBuf::from("/tmp"),
+        external_dir: PathBuf::from("/tmp"),
+        assets_dir: PathBuf::from("/tmp"),
+        base_url: "https://www.roblox.com/".to_string(),
+        roblox_version: "0.0.0".to_string(),
+        package_name: "com.roblox.client".to_string(),
+        abi: "x86_64".to_string(),
+        metrics: Arc::new(WindowMetrics::headless_default()),
+    };
+    let handles = setup_roblox_jni(vm.vm(), &cfg).unwrap();
+
+    let fns = GameActivityFns {
+        on_window_focus_changed: Some(on_focus),
+        on_surface_destroyed: Some(SurfaceDestroyedFn::HandleOnly(on_surf_destroyed)),
+        on_pause: Some(on_pause),
+        on_stop: Some(on_stop),
+        terminate: Some(on_terminate),
+        ..GameActivityFns::default()
+    };
+
+    std::thread::spawn(move || {
+        linker::shims::prepare_thread_looper().unwrap();
+        let mut lc = GameActivityLifecycle::new(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            11,
+            fns,
+        );
+        lc.start_and_present(640, 480, false);
+
+        let target = unsafe { libc::pthread_self() };
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            unsafe { libc::pthread_kill(target, libc::SIGTERM) };
+        });
+
+        let start = Instant::now();
+        let res = super::event_loop::run_headless_loop(&mut lc, &handles, Some(10), false, |_| {});
+        let elapsed = start.elapsed();
+        sender.join().unwrap();
+
+        assert!(res.is_ok(), "unexpected error on SIGTERM: {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt SIGTERM exit, took {elapsed:?}"
+        );
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(
+        *SIG_EVENTS.lock().unwrap(),
+        vec![
+            "focus:1",
+            "focus:0",
+            "surf_destroyed",
+            "pause",
+            "stop",
+            "terminate"
+        ]
+    );
+}
