@@ -223,3 +223,51 @@ fn thread_looper_fd_helpers_attach_wake_and_remove() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn alooper_recovers_from_poisoned_state_lock() {
+    unsafe extern "C" fn hit_cb(fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
+        let mut b = 0u8;
+        unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+        unsafe { &*data.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    std::thread::spawn(|| {
+        let looper = unsafe { alooper_prepare(0) };
+        assert!(!looper.is_null());
+        let inner = unsafe { &*looper.cast::<FakeLooper>() };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = inner.state.lock().unwrap();
+            panic!("poison looper state lock");
+        }));
+
+        let (r, w) = make_pipe();
+        let hits = AtomicUsize::new(0);
+        assert_eq!(
+            unsafe {
+                alooper_add_fd(
+                    looper,
+                    r,
+                    7,
+                    ALOOPER_EVENT_INPUT,
+                    Some(hit_cb),
+                    (&raw const hits).cast_mut().cast(),
+                )
+            },
+            1
+        );
+        let b = 1u8;
+        assert_eq!(unsafe { libc::write(w, (&raw const b).cast(), 1) }, 1);
+        assert_eq!(poll_thread_looper(50), ALOOPER_POLL_CALLBACK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { alooper_remove_fd(looper, r) }, 1);
+
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    })
+    .join()
+    .unwrap();
+}

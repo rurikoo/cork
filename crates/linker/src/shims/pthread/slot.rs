@@ -1,8 +1,8 @@
 use std::ffi::{c_int, c_long, c_void};
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 const MAGIC_MUTEX: u32 = 0x4d54_5831;
 const MAGIC_COND: u32 = 0x434e_4431;
@@ -87,7 +87,9 @@ impl<T, const MAGIC: u32> Boxed<T, MAGIC> {
         if let Some(addr) = slot.load_ptr(MAGIC) {
             return addr as *mut T;
         }
-        let _guard = PTHREAD_LAZY_INIT_LOCK.lock().unwrap();
+        let _guard = PTHREAD_LAZY_INIT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(addr) = slot.load_ptr(MAGIC) {
             return addr as *mut T;
         }
@@ -106,7 +108,9 @@ impl<T, const MAGIC: u32> Boxed<T, MAGIC> {
         if bionic.is_null() {
             return null_err;
         }
-        let _guard = PTHREAD_LAZY_INIT_LOCK.lock().unwrap();
+        let _guard = PTHREAD_LAZY_INIT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let slot = unsafe { &*bionic.cast::<BionicSlot>() };
         if let Some(addr) = slot.load_ptr(MAGIC) {
             let ptr = addr as *mut T;

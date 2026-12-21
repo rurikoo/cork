@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub const ALOOPER_EVENT_INPUT: c_int = 1;
 
@@ -85,6 +85,10 @@ impl Drop for FakeLooper {
 }
 
 impl FakeLooper {
+    pub(super) fn lock_state(&self) -> MutexGuard<'_, LooperState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn new() -> Option<Arc<Self>> {
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
@@ -217,7 +221,7 @@ pub(super) unsafe extern "C" fn alooper_add_fd(
             ep_events |= ep.cast_unsigned();
         }
     }
-    let mut st = l.state.lock().unwrap();
+    let mut st = l.lock_state();
     let generation = st.next_gen;
     let mut ev = libc::epoll_event {
         events: ep_events,
@@ -283,6 +287,6 @@ pub(super) unsafe extern "C" fn alooper_remove_fd(looper: *mut c_void, fd: c_int
         return -1;
     }
     let l = unsafe { &*looper.cast::<FakeLooper>() };
-    let mut st = l.state.lock().unwrap();
+    let mut st = l.lock_state();
     remove_fd_locked(l, &mut st, fd, None)
 }

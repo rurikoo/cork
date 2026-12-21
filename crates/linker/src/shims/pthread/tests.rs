@@ -243,3 +243,31 @@ fn extended_pthread_shims_work_on_bionic_slots() {
         assert_eq!(a_destroy(a), 0);
     }
 }
+
+#[test]
+fn pthread_lazy_init_and_destroy_recover_after_lock_poison() {
+    let mut panic_slot = [0u32; 16];
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        MutexBox::get_or_init(panic_slot.as_mut_ptr().cast::<c_void>(), |_, _| {
+            panic!("poison pthread lazy-init lock");
+        });
+    }));
+
+    let table = symbols();
+    let find = |name: &str| table.iter().find(|(k, _)| *k == name).unwrap().1;
+    let mut storage = [0u32; 16];
+    let mutex = storage.as_mut_ptr().cast::<c_void>();
+
+    unsafe {
+        let lock: unsafe extern "C" fn(*mut c_void) -> c_int =
+            std::mem::transmute(find("pthread_mutex_lock"));
+        let unlock: unsafe extern "C" fn(*mut c_void) -> c_int =
+            std::mem::transmute(find("pthread_mutex_unlock"));
+        let destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+            std::mem::transmute(find("pthread_mutex_destroy"));
+
+        assert_eq!(lock(mutex), 0);
+        assert_eq!(unlock(mutex), 0);
+        assert_eq!(destroy(mutex), 0);
+    }
+}

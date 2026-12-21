@@ -60,7 +60,7 @@ pub(super) unsafe extern "C" fn alooper_poll_once(
     let Some(l) = THREAD_LOOPER.with(|cell| cell.borrow().clone()) else {
         return ALOOPER_POLL_ERROR;
     };
-    if let Some(resp) = l.state.lock().unwrap().pop_valid_pending() {
+    if let Some(resp) = l.lock_state().pop_valid_pending() {
         return unsafe { write_poll_out(resp, out_fd, out_events, out_data) };
     }
 
@@ -93,7 +93,7 @@ pub(super) unsafe extern "C" fn alooper_poll_once(
         }
 
         let callback_job = {
-            let mut st = l.state.lock().unwrap();
+            let mut st = l.lock_state();
             let Some(&fd) = st.tokens.get(&token) else {
                 continue;
             };
@@ -121,14 +121,14 @@ pub(super) unsafe extern "C" fn alooper_poll_once(
 
         if let Some((fd, func, data)) = callback_job {
             if unsafe { func(fd, aevents, data) } == 0 {
-                let mut st = l.state.lock().unwrap();
+                let mut st = l.lock_state();
                 remove_fd_locked(&l, &mut st, fd, Some(token));
             }
             had_callback = true;
         }
     }
 
-    if let Some(resp) = l.state.lock().unwrap().pop_valid_pending() {
+    if let Some(resp) = l.lock_state().pop_valid_pending() {
         unsafe { write_poll_out(resp, out_fd, out_events, out_data) }
     } else if had_callback {
         ALOOPER_POLL_CALLBACK
