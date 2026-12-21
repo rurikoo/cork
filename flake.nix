@@ -76,6 +76,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              CORK_GIT_HASH = self.shortRev or self.dirtyShortRev or "unknown";
               postFixup = ''
                 patchelf --add-rpath "${
                   lib.makeLibraryPath [

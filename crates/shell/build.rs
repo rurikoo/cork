@@ -2,19 +2,29 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CORK_GIT_HASH");
+
     // commit hash
-    let git_hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
+    let git_hash = std::env::var("CORK_GIT_HASH")
         .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "--short", "HEAD"])
+                .output()
+                .ok()
+                .and_then(|output| {
+                    if output.status.success() {
+                        String::from_utf8(output.stdout).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
-        .map_or_else(|| "unknown".to_string(), |s| s.trim().to_string());
+        .unwrap_or_else(|| "unknown".to_string());
 
     let pkg_version = env!("CARGO_PKG_VERSION");
     let full_version = format!("{pkg_version}-{git_hash}");
@@ -37,6 +47,10 @@ fn main() {
                 if ref_file.exists() {
                     println!("cargo:rerun-if-changed={}", ref_file.display());
                 }
+            }
+            let packed_refs = Path::new(&git_dir).join("packed-refs");
+            if packed_refs.exists() {
+                println!("cargo:rerun-if-changed={}", packed_refs.display());
             }
         }
     }
